@@ -18,12 +18,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import asin, atan2, ceil, cos, hypot, isfinite, sin, sqrt, tan, trunc
-from numbers import Integral, Real
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from numbers import Real
+from typing import Any, Literal, cast, overload
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.fft import ifftn
+
+import simrecon
 
 from ..acquisition.layout import _COMPACT_CAPTURE, ModeEvent, _capture_policy, event
 from ..acquisition.layout import integer as _acquisition_integer
@@ -31,11 +33,10 @@ from ..acquisition.layout import scalar as _acquisition_scalar
 from ..acquisition.modes import (
     AcquisitionBands,
     _CompactBands,
-    _UsedBands,
     validate_downstream_bands,
 )
 from ..acquisition.preparation import _REFERENCE as _BAND_REFERENCE
-from ..acquisition.preparation import PreparedBands
+from ..acquisition.preparation import PreparedBands, _is_integer_scalar
 from ..models import SimreconError
 from ..optical_transfer import (
     OpticalTransfer,
@@ -44,9 +45,6 @@ from ..optical_transfer import (
     _Transfer,
     validate_optical_transfer,
 )
-
-if TYPE_CHECKING:
-    from .single_known import KnownReconstruction32, PreparedBands32
 
 _F64 = NDArray[np.float64]
 _C128 = NDArray[np.complex128]
@@ -64,6 +62,8 @@ _REFERENCE = (
 
 class ReconstructionError(SimreconError):
     """Invalid known-parameter input or undefined reconstruction operation."""
+
+    direction_index: int | None = None
 
     def __init__(self, message: str):
         super().__init__("reconstruction-domain", message)
@@ -94,18 +94,22 @@ class KnownReconstruction:
 
 
 @contextmanager
-def _operation() -> Iterator[None]:
+def _operation(*, direction: int | None = None) -> Iterator[None]:
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
             yield
-    except ReconstructionError:
+    except ReconstructionError as error:
+        if direction is not None:
+            error.direction_index = direction
         raise
-    except Exception as error:
-        raise ReconstructionError(f"reconstruction operation failed: {error}") from error
+    except Exception as cause:
+        error = ReconstructionError(f"reconstruction operation failed: {cause}")
+        error.direction_index = direction
+        raise error from cause
 
 
 def _integer(value: Any, name: str, minimum: int = 1) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+    if not _is_integer_scalar(value):
         raise ReconstructionError(f"{name} must be an integer")
     result = int(value)
     if not minimum <= result <= _INT_MAX:
@@ -114,12 +118,13 @@ def _integer(value: Any, name: str, minimum: int = 1) -> int:
 
 
 def _scalar(value: Any, name: str, *, positive: bool = False) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+    kind = type(value)
+    if not issubclass(kind, Real) or issubclass(kind, (bool, np.bool_, np.timedelta64)):
         raise ReconstructionError(f"{name} must be a real scalar")
     # Extract without losing value: narrow floats widen, integers avoid fixed-width
     # abs overflow, and longdouble retains its precision. Check before float().
-    if isinstance(value, np.generic):
-        value = value.item()
+    if issubclass(kind, np.generic):
+        value = np.generic.item(value)
     magnitude: Any = abs(value)
     if magnitude > _F32_MAX:
         raise ReconstructionError(f"{name} exceeds float32 magnitude")
@@ -158,12 +163,9 @@ def _source_extent(value: int, limit: int, name: str) -> None:
         raise ReconstructionError(f"{name} exceeds source integer/byte representation")
 
 
-def _parameter_array(
-    value: Any, name: str, shape: tuple[int, ...], *, complex_ok: bool, require_actual: bool = False
-) -> Any:
-    if require_actual:
-        value = np.asarray(value) if issubclass(type(value), np.ndarray) else None
-    if not isinstance(value, np.ndarray) or value.shape != shape:
+def _parameter_array(value: Any, name: str, shape: tuple[int, ...], *, complex_ok: bool) -> Any:
+    value = np.asarray(value) if issubclass(type(value), np.ndarray) else None
+    if value is None or value.shape != shape:
         raise ReconstructionError(f"{name} must be a NumPy array of shape {shape}")
     dtype = value.dtype
     valid = (
@@ -200,7 +202,8 @@ class _Grid:
         return self.axial * z, int(self.lateral * y), int(self.lateral * x)
 
 
-def _validate_bands(bands: Any) -> tuple[_Grid, _UsedBands | None]:
+def _validate_bands(bands: Any) -> tuple[_Grid, _C128, _F64]:
+    """Return the actual arrays checked here, even for subclassed records."""
     if issubclass(type(bands), AcquisitionBands) or (
         _COMPACT_CAPTURE.get() and isinstance(bands, _CompactBands)
     ):
@@ -211,17 +214,19 @@ def _validate_bands(bands: Any) -> tuple[_Grid, _UsedBands | None]:
         grid = _Grid(
             shape, used.orders, used.lateral, used.axial, used.dxy, used.dz, used.scale, used.mode
         )
-        return grid, used
-    if not isinstance(bands, PreparedBands):
+        return grid, used.quadratures, used.noise
+    if not issubclass(type(bands), PreparedBands):
         raise ReconstructionError("bands must be a PreparedBands or AcquisitionBands record")
-    if not isinstance(bands.input_shape, tuple) or len(bands.input_shape) != 6:
+    input_shape = bands.input_shape
+    if not issubclass(type(input_shape), tuple) or len(input_shape) != 6:
         raise ReconstructionError("bands input_shape must contain six dimensions")
-    shape = tuple(_integer(n, "bands dimension") for n in bands.input_shape)
+    shape = tuple(_integer(n, "bands dimension") for n in input_shape)
     t, d, p, z, y, x = shape
     if z < 2 or x < 2 or x % 2:
         raise ReconstructionError("bands require Z>=2 and even X>=2")
     q = bands.quadratures
-    if not isinstance(q, np.ndarray) or q.ndim != 6 or q.dtype != np.complex128:
+    q = np.asarray(q) if issubclass(type(q), np.ndarray) else None
+    if q is None or q.ndim != 6 or q.dtype != np.complex128:
         raise ReconstructionError("bands quadratures must be complex128 with six axes")
     slots = q.shape[2]
     orders = (slots + 1) // 2
@@ -230,7 +235,8 @@ def _validate_bands(bands: Any) -> tuple[_Grid, _UsedBands | None]:
     if q.shape != (t, d, slots, z, y, x // 2 + 1):
         raise ReconstructionError("bands quadratures disagree with input_shape")
     noise = bands.noise_variance_factors
-    if not isinstance(noise, np.ndarray) or noise.dtype != np.float64 or noise.shape != (d, orders):
+    noise = np.asarray(noise) if issubclass(type(noise), np.ndarray) else None
+    if noise is None or noise.dtype != np.float64 or noise.shape != (d, orders):
         raise ReconstructionError("bands noise_variance_factors must be float64 (D,O)")
     lateral = _integer(bands.lateral_zoom, "lateral_zoom")
     axial = _integer(bands.axial_zoom, "axial_zoom")
@@ -241,9 +247,9 @@ def _validate_bands(bands: Any) -> tuple[_Grid, _UsedBands | None]:
         orders,
         lateral,
         axial,
-        _scalar(bands.dxy_um, "dxy_um", positive=True),
-        _scalar(bands.dz_um, "dz_um", positive=True),
-        _scalar(bands.input_scale, "input_scale", positive=True),
+        _acquisition_scalar(bands.dxy_um, "dxy_um", positive=True),
+        _acquisition_scalar(bands.dz_um, "dz_um", positive=True),
+        _acquisition_scalar(bands.input_scale, "input_scale", positive=True),
     )
     oz, oy, ox = grid.output_shape
     for name, count in (
@@ -287,7 +293,7 @@ def _validate_bands(bands: Any) -> tuple[_Grid, _UsedBands | None]:
     _finite(noise, "bands noise_variance_factors")
     if (noise <= 0).any():
         raise ReconstructionError("bands noise_variance_factors must be positive")
-    return grid, None
+    return grid, q, noise
 
 
 def wrap_angle_once(angle: float) -> float:
@@ -346,10 +352,13 @@ class _PreciseTaper:
         self.trace, self.time = trace, time
         directions = len(carriers)
         angles = []
-        for x, y in carriers:
-            if x == 0 and y == 0:
-                raise ReconstructionError("precise precompute: undefined zero carrier polar angle")
-            angles.append(np.pi if y == 0 and x < 0 else atan2(y, x))
+        for direction, (x, y) in enumerate(carriers):
+            with _operation(direction=direction):
+                if x == 0 and y == 0:
+                    raise ReconstructionError(
+                        "precise precompute: undefined zero carrier polar angle"
+                    )
+                angles.append(np.pi if y == 0 and x < 0 else atan2(y, x))
         starts = [angle - np.pi / (2 * directions) for angle in angles]
         self.boundaries = [wrap_angle_once(v) for v in (*starts, *(v + np.pi for v in starts))]
         _finite(self.boundaries, "precise sector boundaries")
@@ -660,11 +669,12 @@ def calculate_native_support(
     le = (wavelength / immersion) / 1000
     lx = 0.88 * le
     theta = asin(na / immersion)
-    b = hypot(float(carriers[0, 0]), float(carriers[0, 1]))
-    for argument in (b * lx / 2, b * lx / 2 - 0.1 * sin(theta)):
-        if not isfinite(argument) or not -1 <= argument <= 1:
-            raise ReconstructionError("carrier asin argument is outside its real domain")
-        asin(argument)
+    with _operation(direction=0):
+        b = hypot(float(carriers[0, 0]), float(carriers[0, 1]))
+        for argument in (b * lx / 2, b * lx / 2 - 0.1 * sin(theta)):
+            if not isfinite(argument) or not -1 <= argument <= 1:
+                raise ReconstructionError("carrier asin argument is outside its real domain")
+            asin(argument)
     radius = _positive(min(2 * na / (wavelength / 1000), 1 / (2 * grid.dxy)), "radial cutoff")
     cutoff = ((1 - cos(theta)) / le) / dzf
     _finite(cutoff, "axial cutoff")
@@ -718,8 +728,8 @@ def _filter_native_quadratures_into(
     # copied values there except for the source's reflected zero writes below.
     ys = range(1 - ysize // 2, ysize // 2 + 1)
     xs = range(1 - xsize // 2, xsize // 2 + 1)
-    for t in range(tcount):
-        for d in range(directions):
+    for t, d in np.ndindex(tcount, directions):
+        with _operation(direction=d):
             for m, cutoff in enumerate(filtering.cutoffs):
                 slots: tuple[int, ...] = (0,) if m == 0 else (2 * m - 1, 2 * m)
                 plus = np.zeros((zsize, ysize, xsize), np.complex128) if m else None
@@ -838,8 +848,8 @@ def assemble_signed_image(
     xsize = grid.shape[-1]
     oz, oy, ox = grid.output_shape
     image = np.zeros((tcount, oz, oy, ox), np.float64)
-    for t in range(tcount):
-        for d in range(directions):
+    for t, d in np.ndindex(tcount, directions):
+        with _operation(direction=d):
             for m in range(int(omit), grid.orders):
                 padded = np.zeros(grid.output_shape, np.complex128)
                 for k in range(zsize):
@@ -899,6 +909,8 @@ def _readonly(array: Any) -> Any:
     return array
 
 
+# Single-profile records import this module's shared numerical helpers. Resolve
+# those types through the public package once initialization has completed.
 @overload
 def reconstruct_known(
     bands: PreparedBands | AcquisitionBands,
@@ -927,7 +939,7 @@ def reconstruct_known(
 
 @overload
 def reconstruct_known(
-    bands: "PreparedBands32",
+    bands: "simrecon.PreparedBands32",
     transfer: OpticalTransfer,
     *,
     carriers_cyc_um: Any,
@@ -948,12 +960,12 @@ def reconstruct_known(
     filter_overlaps: bool = True,
     explode_factor: float = 1.0,
     precision: Literal["single-mixed-v1"],
-) -> "KnownReconstruction32": ...
+) -> "simrecon.KnownReconstruction32": ...
 
 
 @overload
 def reconstruct_known(
-    bands: "PreparedBands | AcquisitionBands | PreparedBands32",
+    bands: "PreparedBands | AcquisitionBands | simrecon.PreparedBands32",
     transfer: OpticalTransfer,
     *,
     carriers_cyc_um: Any,
@@ -974,11 +986,11 @@ def reconstruct_known(
     filter_overlaps: bool = True,
     explode_factor: float = 1.0,
     precision: str,
-) -> "KnownReconstruction | KnownReconstruction32": ...
+) -> "KnownReconstruction | simrecon.KnownReconstruction32": ...
 
 
 def reconstruct_known(
-    bands: "PreparedBands | AcquisitionBands | PreparedBands32",
+    bands: "PreparedBands | AcquisitionBands | simrecon.PreparedBands32",
     transfer: OpticalTransfer,
     *,
     carriers_cyc_um: Any,
@@ -999,7 +1011,7 @@ def reconstruct_known(
     filter_overlaps: bool = True,
     explode_factor: float = 1.0,
     precision: str = "double",
-) -> "KnownReconstruction | KnownReconstruction32":
+) -> "KnownReconstruction | simrecon.KnownReconstruction32":
     """Filter native bands and assemble a signed image with supplied parameters.
 
     Parameters
@@ -1133,8 +1145,8 @@ def _reconstruct_known(
 ) -> KnownReconstruction:
     """Shared scientific core; the caller chooses only diagnostic capture."""
     with _operation():
-        grid, used = _validate_bands(bands)
-        acquisition = used is not None
+        grid, quadratures, noise = _validate_bands(bands)
+        acquisition = issubclass(type(bands), (AcquisitionBands, _CompactBands))
         table = validate_optical_transfer(transfer, require_actual=acquisition)
         if table.norders < grid.orders:
             raise ReconstructionError("transfer has insufficient orders")
@@ -1151,6 +1163,9 @@ def _reconstruct_known(
             raise ReconstructionError("numerical_aperture exceeds caller physical domain")
         w = resolve_scalar(wiener, "wiener", positive=True)
         increment = _acquisition_scalar(wiener_increment, "wiener_increment")
+        # Rounded preincrements can change the sign of a decreasing sequence's
+        # endpoint. Evaluate that endpoint once without dividing by T.
+        endpoint = _positive(w + increment, "effective Wiener parameter")
         explode = _acquisition_scalar(explode_factor, "explode_factor")
         exponent = (
             None
@@ -1205,14 +1220,12 @@ def _reconstruct_known(
             "carriers_cyc_um",
             (directions, 2),
             complex_ok=False,
-            require_actual=acquisition,
         )
         mods = _parameter_array(
             modulation,
             "modulation",
             (directions, grid.orders - 1),
             complex_ok=True,
-            require_actual=acquisition,
         )
         dzf = _positive(
             1 / (grid.shape[3] * grid.dz) if grid.dz > 0 else table.dkz_cyc_um, "dz sampling"
@@ -1222,13 +1235,11 @@ def _reconstruct_known(
         dy = _positive(1 / (grid.shape[-2] * grid.dxy), "dxy sampling")
         amplitudes = np.ones((directions, grid.orders), np.complex128)
         amplitudes[:, 1:] = mods
-        noise = bands.noise_variance_factors if used is None else used.noise
         inverse_noise = 1 / np.array(noise, dtype=np.float64, copy=True)
         _finite(inverse_noise, "inverse noise weight")
         taper_radius = _positive(radius + hypot(*carriers[0]) * (grid.orders - 1), "taper cutoff")
         sr = sr_bins * min(dx, dy)
         _finite(sr, "suppression radius")
-        quadratures = bands.quadratures if used is None else used.quadratures
         private_compact = _COMPACT_CAPTURE.get() and isinstance(bands, _CompactBands)
         # Only private compact preparation storage can serve as the stable source;
         # full/direct stages retain their independent snapshot of mutable bands.
@@ -1244,7 +1255,10 @@ def _reconstruct_known(
         current = w
         for t in range(grid.shape[0]):
             previous = current
-            current = _positive(current + step, "effective Wiener parameter")
+            if increment < 0 and t == grid.shape[0] - 1:
+                current = endpoint
+            else:
+                current = _positive(current + step, "effective Wiener parameter")
             square = _positive(current * current, "wiener square")
             effective.append(current)
             if extended:

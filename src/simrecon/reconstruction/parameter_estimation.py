@@ -17,7 +17,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from numbers import Integral, Real
+from numbers import Real
 from typing import Any, cast
 
 import numpy as np
@@ -29,11 +29,10 @@ from ..acquisition.layout import scalar as _acquisition_scalar
 from ..acquisition.modes import (
     AcquisitionBands,
     _CompactBands,
-    _UsedBands,
     validate_downstream_bands,
 )
 from ..acquisition.preparation import _REFERENCE as _BAND_REFERENCE
-from ..acquisition.preparation import PreparedBands
+from ..acquisition.preparation import PreparedBands, _is_integer_scalar
 from ..models import SimreconError
 from ..optical_transfer import (
     OpticalTransfer,
@@ -139,7 +138,7 @@ def _finite(value: Any, name: str) -> None:
 
 
 def _integer(value: Any, name: str) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+    if not _is_integer_scalar(value):
         raise ParameterEstimationError(f"{name} must be an integer scalar")
     result = int(value)
     _signed(result, name)
@@ -154,10 +153,11 @@ def _signed(value: int, name: str) -> None:
 
 
 def _scalar(value: Any, name: str, *, positive: bool = False) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+    kind = type(value)
+    if not issubclass(kind, Real) or issubclass(kind, (bool, np.bool_, np.timedelta64)):
         raise ParameterEstimationError(f"{name} must be a nonboolean real scalar")
-    if isinstance(value, np.generic):
-        value = value.item()
+    if issubclass(kind, np.generic):
+        value = np.generic.item(value)
     magnitude: Any = abs(value)
     if magnitude > _F32:
         raise ParameterEstimationError(f"{name} exceeds float32 magnitude")
@@ -201,12 +201,9 @@ def _finish_owned(value: _Array) -> _Array:
     return value
 
 
-def _real_array(
-    value: Any, name: str, shape: tuple[int, ...], *, require_actual: bool = False
-) -> _Array:
-    if require_actual:
-        value = np.asarray(value) if issubclass(type(value), np.ndarray) else None
-    if not isinstance(value, np.ndarray) or value.shape != shape:
+def _real_array(value: Any, name: str, shape: tuple[int, ...]) -> _Array:
+    value = np.asarray(value) if issubclass(type(value), np.ndarray) else None
+    if value is None or value.shape != shape:
         raise ParameterEstimationError(f"{name} must be a NumPy array of shape {shape}")
     dtype = value.dtype
     if not (
@@ -237,7 +234,10 @@ class _Grid:
     mode: str = "3d"
 
 
-def _validate_bands(bands: Any, transfer: _Transfer) -> tuple[_Grid, _UsedBands | None]:
+def _validate_bands(
+    bands: Any, transfer: _Transfer
+) -> tuple[_Grid, _Array, tuple[tuple[str, str], ...] | None]:
+    """Return the actual checked quadratures, even for subclassed records."""
     if issubclass(type(bands), AcquisitionBands) or (
         _COMPACT_CAPTURE.get() and isinstance(bands, _CompactBands)
     ):
@@ -270,17 +270,19 @@ def _validate_bands(bands: Any, transfer: _Transfer) -> tuple[_Grid, _UsedBands 
             *frequencies,
             mode=used.mode,
         )
-        return grid, used
-    if not isinstance(bands, PreparedBands):
+        return grid, used.quadratures, used.reference
+    if not issubclass(type(bands), PreparedBands):
         raise ParameterEstimationError("bands must be a PreparedBands or AcquisitionBands record")
-    if not isinstance(bands.input_shape, tuple) or len(bands.input_shape) != 6:
+    input_shape = bands.input_shape
+    if not issubclass(type(input_shape), tuple) or len(input_shape) != 6:
         raise ParameterEstimationError("bands input_shape requires six dimensions")
-    shape = tuple(_integer(n, "bands dimension") for n in bands.input_shape)
+    shape = tuple(_integer(n, "bands dimension") for n in input_shape)
     t, d, p, z, y, x = shape
     if z < 2 or x < 2 or x % 2:
         raise ParameterEstimationError("bands require Z>=2 and even X>=2")
     q = bands.quadratures
-    if not isinstance(q, np.ndarray) or q.ndim != 6 or q.dtype != np.complex128:
+    q = np.asarray(q) if issubclass(type(q), np.ndarray) else None
+    if q is None or q.ndim != 6 or q.dtype != np.complex128:
         raise ParameterEstimationError("bands quadratures require six-axis complex128")
     slots = q.shape[2]
     orders = (slots + 1) // 2
@@ -289,15 +291,16 @@ def _validate_bands(bands: Any, transfer: _Transfer) -> tuple[_Grid, _UsedBands 
     if q.shape != (t, d, slots, z, y, x // 2 + 1):
         raise ParameterEstimationError("bands quadratures disagree with input_shape")
     noise = bands.noise_variance_factors
-    if not isinstance(noise, np.ndarray) or noise.dtype != np.float64 or noise.shape != (d, orders):
+    noise = np.asarray(noise) if issubclass(type(noise), np.ndarray) else None
+    if noise is None or noise.dtype != np.float64 or noise.shape != (d, orders):
         raise ParameterEstimationError("bands noise_variance_factors require float64 (D,O)")
     lateral = _integer(bands.lateral_zoom, "lateral_zoom")
     axial = _integer(bands.axial_zoom, "axial_zoom")
     if float(np.float32(lateral)) != lateral:
         raise ParameterEstimationError("lateral_zoom requires exact source float32 representation")
-    dxy = _scalar(bands.dxy_um, "dxy_um", positive=True)
-    dz = _scalar(bands.dz_um, "dz_um", positive=True)
-    scale = _scalar(bands.input_scale, "input_scale", positive=True)
+    dxy = _acquisition_scalar(bands.dxy_um, "dxy_um", positive=True)
+    dz = _acquisition_scalar(bands.dz_um, "dz_um", positive=True)
+    scale = _acquisition_scalar(bands.input_scale, "input_scale", positive=True)
     for name, count in (
         ("quadrature count", slots),
         ("quadrature/phase product", slots * p),
@@ -335,7 +338,7 @@ def _validate_bands(bands: Any, transfer: _Transfer) -> tuple[_Grid, _UsedBands 
         raise ParameterEstimationError(
             "derived sampling frequencies must remain finite and positive"
         )
-    return _Grid(shape, orders, dxy, dz, lateral, axial, scale, *frequencies), None
+    return _Grid(shape, orders, dxy, dz, lateral, axial, scale, *frequencies), q, None
 
 
 class _ParameterEstimator:
@@ -622,11 +625,13 @@ class _ParameterEstimator:
             * (x[None, :] * carrier[0] + y[:, None] * carrier[1])
         )
         _finite(phase, "centered positive phase ramp")
-        lower = build.spatial[0]
-        higher = build.spatial[1] * np.exp(1j * phase)
+        # The ramp has unit modulus. Its rounded components must not turn an
+        # equal-energy singularity into an apparent nonzero gap.
+        lower, higher = build.spatial
         sx = float(np.sum(np.abs(lower) ** 2))
         sy = float(np.sum(np.abs(higher) ** 2))
-        cross = complex(np.sum(np.conjugate(lower) * higher))
+        ramped = higher * np.exp(1j * phase)
+        cross = complex(np.sum(np.conjugate(lower) * ramped))
         _finite((sx, sy, cross), "regression energies/cross")
         if sx <= 0:
             raise ParameterEstimationError("no lower overlap energy (SX)")
@@ -1106,20 +1111,15 @@ def _estimate_parameters(
         ):
             if type(flag) is not bool:
                 raise ParameterEstimationError(f"{name} must be an actual boolean")
-        table = validate_optical_transfer(
-            transfer,
-            require_actual=(
-                issubclass(type(bands), AcquisitionBands) or isinstance(bands, _CompactBands)
-            ),
-        )
-        grid, used = _validate_bands(bands, table)
+        acquisition = issubclass(type(bands), (AcquisitionBands, _CompactBands))
+        table = validate_optical_transfer(transfer, require_actual=acquisition)
+        grid, quadratures, acquisition_reference = _validate_bands(bands, table)
         if search_carriers and grid.orders < (2 if grid.shape[3] == 1 else 3):
             raise ParameterEstimationError(
                 "carrier search requires two orders in 2d or three in 3d"
             )
         if table.norders < grid.orders:
             raise ParameterEstimationError("transfer requires all used orders")
-        acquisition = used is not None
         resolve_integer = _acquisition_integer if acquisition else _integer
         resolve_scalar = _acquisition_scalar if acquisition else _scalar
         wavelength = resolve_integer(wavelength_nm, "wavelength_nm")
@@ -1132,19 +1132,12 @@ def _estimate_parameters(
                 "numerical_aperture/immersion_index outside optical domain"
             )
         times, directions = grid.shape[:2]
-        initial = _real_array(
-            initial_carriers_cyc_um,
-            "initial_carriers_cyc_um",
-            (directions, 2),
-            require_actual=acquisition,
-        )
+        initial = _real_array(initial_carriers_cyc_um, "initial_carriers_cyc_um", (directions, 2))
         floors = None
         if amplitude_floors is not None:
             if grid.orders > 25:
                 raise ParameterEstimationError("amplitude floors require O<=25")
-            floors = _real_array(
-                amplitude_floors, "amplitude_floors", (grid.orders - 1,), require_actual=acquisition
-            )
+            floors = _real_array(amplitude_floors, "amplitude_floors", (grid.orders - 1,))
             if (floors <= 0).any():
                 raise ParameterEstimationError("amplitude_floors must be strictly positive")
         wavelength_um = wavelength / 1000
@@ -1159,7 +1152,6 @@ def _estimate_parameters(
         if cutoff > z // 2:
             cutoff = max(z // 2 - 1, 0)
         _signed(z + cutoff, "wrapped axial z+Z")
-        quadratures = bands.quadratures if used is None else used.quadratures
         # Compact preparation owns this read-only source role until all downstream
         # stages finish. Public/full calls still snapshot writable caller bands.
         if not (_COMPACT_CAPTURE.get() and isinstance(bands, _CompactBands)):
@@ -1266,10 +1258,10 @@ def _estimate_parameters(
                 input_scale=grid.scale,
             ).items()
         )
-        if used is not None:
+        if acquisition_reference is not None:
             settings += (
                 ("acquisition_mode", grid.mode),
-                ("acquisition_reference_sha256", used.reference),
+                ("acquisition_reference_sha256", acquisition_reference),
             )
         return EstimatedParameters(
             _finish_owned(carriers),
