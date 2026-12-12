@@ -371,3 +371,40 @@ def test_priism_file_reads_do_not_fetch_unselected_bytes(
         np.testing.assert_array_equal(block.data, expected[None, ...])
     for begin, end in fetched:
         assert any(low <= begin < end <= high for low, high in allowed), (fetched, allowed)
+
+
+@pytest.mark.parametrize("consumer", ["estimate", "reconstruct"])
+@pytest.mark.parametrize("field", ["immersion_index", "numerical_aperture"])
+def test_prepared_bands_optics_bounds_apply_before_rounding(consumer: str, field: str) -> None:
+    """CE04 K24 and CE05 govern the supplied real values at both direct entries."""
+    bands = controlled_bands(orders=2)
+    table = unit_transfer()
+    carriers = np.zeros((1, 2))
+    limit = Fraction(2) if field == "immersion_index" else Fraction(3, 2)
+    optics = dict(OPTICS, immersion_index=limit, numerical_aperture=Fraction(3, 2))
+
+    def consume() -> Any:
+        if consumer == "estimate":
+            return sr.estimate_parameters(
+                bands, table, initial_carriers_cyc_um=carriers, search_carriers=False, **optics
+            )
+        return sr.reconstruct_known(
+            bands,
+            table,
+            carriers_cyc_um=carriers,
+            modulation=np.ones((1, 1)),
+            wiener=1.0,
+            suppress_singularities=False,
+            output_taper="none",
+            **optics,
+        )
+
+    control = consume()
+    assert dict(control.resolved_settings)[field] == limit
+    assert np.isfinite(control.modulation if consumer == "estimate" else control.image).all()
+    excess = limit + Fraction(1, 2**60)
+    assert excess > limit and float(excess) == float(limit)
+    optics[field] = excess
+    error = sr.ParameterEstimationError if consumer == "estimate" else sr.ReconstructionError
+    with pytest.raises(error, match=r"(?i)immersion|aperture|\bNA\b|optic|index"):
+        consume()
