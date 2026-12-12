@@ -748,3 +748,80 @@ def test_orthogonal_periodic_on_off_patterns_have_no_diagonal_noise() -> None:
     settings["wavelength_nm"] = 500
     with pytest.raises(sr.AcquisitionModeError, match="(?i)noise|statistic|zero"):
         sr.prepare_acquisition_bands(raw, **settings)
+
+
+@pytest.mark.parametrize("center_change", [0, -0.125, 0.125])
+def test_bead_slope_at_dark_pixel_preserves_compensated_lattice_sign(center_change: float) -> None:
+    raw = np.zeros((3, 2, 20, 20), dtype=np.float32)
+    raw[0, 0, 2::4, 2::4] = 3
+    raw[:, 0, 10, 10] = [33, 31, 29]
+    slope = np.full((20, 20), 1.1)
+    slope[10, 10] += center_change
+
+    def prepare() -> Any:
+        return sr.prepare_bead_otf(
+            raw,
+            dxy_um=1,
+            dz_um=1,
+            linespacing_um=1,
+            wavelength_nm=500,
+            background_map=np.zeros((20, 20)),
+            slope_map=slope,
+        )
+
+    original = prepare()
+    slope[1, 1] += 0.125  # Zero at every z and phase, so no corrected sample changes.
+    changed = prepare()
+    for result in (original, changed):
+        # The uniform part of C vanishes at every r=2 cell by fifth roots.
+        # The remaining center impulses C=change and S=(1.1+change)/sqrt(3)
+        # share positive sphere weights and the common normalization.
+        c, s = result.quadratures[1:3, 2, 0].real
+        assert s > 0
+        expected = sqrt(3) * center_change / (1.1 + center_change)
+        assert_allclose(c / s, expected, rtol=0, atol=1e-9)
+        phi = result.quadrature_angles_rad[0]
+        if center_change == 0:
+            assert 0 < phi < pi / 2
+            assert result.transfer.samples[1, 2, 0].real < 0
+        elif center_change < 0:
+            assert pi < phi < 3 * pi / 2
+        else:
+            assert -pi / 2 < phi < 0
+    # Q0 mass <65 and sphere response >.96 imply S>.008. At 2e-12
+    # per normalized amplitude, the ratio error is <1e-9 and the 22-cell
+    # norms perturb the angle by <4e-10 radians per result.
+    assert_allclose(original.transfer.samples, changed.transfer.samples, rtol=0, atol=1e-9)
+
+
+def test_off_noise_cutoff_is_invariant_to_slope_at_zero_corrected_count() -> None:
+    raw = np.ones((1, 1, 3, 1, 10, 10), dtype=np.int16)
+    raw[..., ::5] += 1
+    raw[..., ::5, :] += 1
+    outside = sum(i * i + j * j > 9 for j in range(-4, 6) for i in range(6))
+    for dark_slope in (1, 1.125):
+        slope = np.ones((10, 10))
+        slope[1, 1] = dark_slope
+        # Both inputs have raw=background at (1,1). After correction
+        # the sum of two axial patterns still has no diagonal harmonics.
+        settings = options(
+            dxy_um=0.1,
+            background=1,
+            flatfield_slope=slope,
+            combine_off_orders=np.array([1, 0]),
+            off_exposures=raw[..., None, :, :].copy(),
+        )
+        settings.update(optics(wavelength_nm=520, numerical_aperture=1, immersion_index=1.25))
+        valid = sr.prepare_acquisition_bands(raw, **settings)
+        (combination,) = events(valid, "off-combination")
+        # Removing DC leaves the same three outside powers and the same
+        # error budget as the orthogonal period-five control at C=3.
+        assert_allclose(
+            [combination["on_noise"], combination["off_noise"]],
+            3 * 0.6**2 / outside,
+            rtol=1e-11,
+            atol=0,
+        )
+        settings["wavelength_nm"] = 500
+        with pytest.raises(sr.AcquisitionModeError, match="(?i)noise|statistic|zero"):
+            sr.prepare_acquisition_bands(raw, **settings)
