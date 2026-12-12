@@ -946,7 +946,7 @@ def _project_lateral_even_inplace(shifted: _F64) -> None:
         plane *= 0.5
 
 
-def _reduce_bead_cycles(groups: dict[int, int], period: int) -> dict[int, int]:
+def _reduce_root_cycles(groups: dict[int, int], period: int) -> dict[int, int]:
     """Reduce a sparse polynomial at a primitive root of unity exactly.
 
     For each prime power q**a dividing the period, exponents separated by
@@ -989,15 +989,27 @@ _BINARY64_SCALE = 1 << 1074
 
 
 def _bead_phase_residues(
-    values: _F64,
-    center: NDArray[np.intp],
-    steps: list[tuple[int, int, int]],
+    raw: NDArray[Any],
+    slopes: _F64 | None,
+    steps: list[tuple[int, int, int, int, float]],
     period: int,
-) -> dict[int, int]:
-    """Group one exposure's real Fourier terms in units of 2**-1074."""
-    xc, yc, zc = map(int, center)
-    groups: dict[int, int] = {}
-    for iz, plane in enumerate(values):
+) -> dict[float, dict[int, int]]:
+    """Group exact Fourier phases separately for each sphere divisor.
+
+    Replay one validated plane at a time before constant background
+    subtraction. The map offset, including any spatial variation, is the
+    same across phases and cancels in every nonzero phase order. The edge
+    operator is linear, so a common slope can also be applied after summing.
+    """
+    groups: dict[float, dict[int, int]] = {s: {} for *_, s in steps}
+    terms = [(sx, sy, sz, origin, groups[s]) for sx, sy, sz, origin, s in steps]
+    for iz, source in enumerate(raw):
+        plane = np.array(source, dtype=np.float64, copy=True)
+        if plane[-1, -1] < 0:
+            plane[-1, -1] = plane[-1, -2]
+        if slopes is not None:
+            plane *= slopes
+        apodize_bead_edges_inplace(plane)
         # X>=8 makes every lateral frequency at X//8 nonzero. Subtracting
         # a constant exactly keeps uniform backgrounds out of the inner sum.
         reference = float(plane[0, 0])
@@ -1007,10 +1019,10 @@ def _bead_phase_residues(
             for ix in np.flatnonzero(row != reference).tolist():
                 numerator, denominator = float(row[ix]).as_integer_ratio()
                 amplitude = numerator * (_BINARY64_SCALE // denominator) - baseline
-                for sx, sy, sz in steps:
-                    turn = ((ix - xc) * sx + (iy - yc) * sy + (iz - zc) * sz) % period
+                for sx, sy, sz, origin, group in terms:
+                    turn = (ix * sx + iy * sy + iz * sz - origin) % period
                     turn = min(turn, period - turn)
-                    groups[turn] = groups.get(turn, 0) + amplitude
+                    group[turn] = group.get(turn, 0) + amplitude
     return groups
 
 
@@ -1027,50 +1039,72 @@ def _bead_sign_sum(exposures: list[dict[int, int]], slot: int, period: int, coun
             for turn in (a + b, a - b, b - a, -a - b):
                 t = turn % period
                 groups[t] = groups.get(t, 0) + weight
-    reduced = _reduce_bead_cycles(groups, period)
+    reduced = _reduce_root_cycles(groups, period)
     # The polynomial is real. Measure its cosine angles from the nearest
     # quarter turn so that the real part of either imaginary unit is exact.
     return fsum(
-        (weight / _BINARY64_SCALE) * sin(2 * pi * (period // 4 - min(t, period - t)) / period)
+        (weight / _BINARY64_SCALE) * sin(2 * pi * ((period // 4 - min(t, period - t)) / period))
         for t, weight in reduced.items()
     ) / (4 * p * count)
 
 
 def _refine_bead_sign_inplace(
     radial: _C128,
-    images: _F64,
-    center: NDArray[np.intp],
+    raw: NDArray[Any],
+    slopes: _F64 | None,
+    center: _F64,
     peaks: _F64,
-    radius: NDArray[np.int64],
-    fix_radial_from: int,
+    rows: NDArray[np.intp],
+    columns: NDArray[np.intp],
+    axial: int,
+    divisors: _F64,
 ) -> None:
     """Refine cancellation-sensitive sign samples before scaling and masking."""
-    p, nz, ny, nx = images.shape
+    p, nz, ny, nx = raw.shape
     r = nx // 8
-    # A requested radial repair will replace z=0 by the first conjugate pair.
-    axial = int(nz > 1 and 0 < fix_radial_from <= r)
-    rows, columns = np.nonzero(radius == r)
     # Use the roundoff scale of a separable finite sum plus the radial sum
     # to select the evaluation method only. No threshold sets a sign or zero.
     error = (p + nx + ny + nz + rows.size) * np.finfo(np.float64).eps
-    slots = [
-        slot
-        for slot in range(1, p)
-        if peaks[slot] and abs(radial[slot, r, axial].real) <= error * nz * ny * nx * peaks[slot]
-    ]
-    if not slots:
+    by_weights: dict[tuple[float, ...], list[int]] = {}
+    for slot in range(1, p):
+        smallest = float(np.min(np.abs(divisors[slot])))
+        sample = abs(float(radial[slot, r, axial].real))
+        if peaks[slot] and sample * smallest <= error * nz * ny * nx * peaks[slot]:
+            by_weights.setdefault(tuple(divisors[slot].tolist()), []).append(slot)
+    if not by_weights:
         return
-    period = lcm(4, p, nx, ny, nz if axial else 1)
-    # The real part of the axial conjugate projection averages +/- axial.
-    steps = [
-        (int(kx) * (period // nx), int(ky) * (period // ny), kz * (period // nz))
-        for ky, kx in zip(rows, columns, strict=True)
-        for kz in ((1, -1) if axial else (0,))
-    ]
-    exposures = [_bead_phase_residues(image, center, steps, period) for image in images]
-    for slot in slots:
-        value = _bead_sign_sum(exposures, slot, period, len(steps))
-        radial.real[slot, r, axial] = radial.real[slot, r, -axial] = value
+    scale = 1.0
+    if slopes is not None and np.all(slopes == slopes[0, 0]):
+        scale = float(slopes[0, 0])
+        slopes = None
+    # A binary64 center is a rational number. Its extra powers of two
+    # enlarge the cycle period, without allocating an array of that length.
+    (cx, dx), (cy, dy), (cz, dz) = (float(c).as_integer_ratio() for c in center)
+    period = lcm(4, p, nx * dx, ny * dy, nz * dz if axial else 1)
+    ox = cx * (period // (nx * dx))
+    oy = cy * (period // (ny * dy))
+    oz = cz * (period // (nz * dz)) if axial else 0
+    # Axial projection averages the two partner values. The self-paired
+    # Nyquist has the positive index on both visits, even for a fractional z.
+    partners = (1, -1) if axial and nz > 2 else (axial,)
+    for weights, slots in by_weights.items():
+        steps = []
+        for row, column, sphere in zip(rows, columns, weights, strict=True):
+            kx = int(column)
+            ky = int(row) if row <= ny // 2 else int(row) - ny
+            for kz in partners:
+                origin = kx * ox + ky * oy + kz * oz
+                steps.append(
+                    (kx * (period // nx), ky * (period // ny), kz * (period // nz), origin, sphere)
+                )
+        exposures = [_bead_phase_residues(image, slopes, steps, period) for image in raw]
+        for slot in slots:
+            # Only cells sharing a divisor can cancel before compensation.
+            value = scale * fsum(
+                _bead_sign_sum([e[s] for e in exposures], slot, period, len(steps)) / s
+                for s in exposures[0]
+            )
+            radial.real[slot, r, axial] = radial.real[slot, r, -axial] = value
 
 
 def build_bead_radial_quadratures(
@@ -1083,7 +1117,8 @@ def build_bead_radial_quadratures(
     angle: float,
     compensate: bool,
     fix_radial_from: int,
-    sign_images: _F64 | None,
+    raw: NDArray[Any],
+    slopes: _F64 | None,
 ) -> _C128:
     """Transform, center, compensate and radially average bead quadratures.
 
@@ -1106,9 +1141,11 @@ def build_bead_radial_quadratures(
     fix_radial_from : int
         First radius of subsequent radial repair, zero if disabled. Selects
         which axial sample determines the sign used in order combination.
-    sign_images : numpy.ndarray or None
-        Background-subtracted phase data for resolving cancellation at an
-        integer-centered, uncompensated sign sample.
+    raw : numpy.ndarray
+        Validated bead observations before background subtraction, borrowed
+        for cancellation-sensitive sign decisions.
+    slopes : numpy.ndarray or None
+        Camera slope map only when the camera correction is selected.
 
     Returns
     -------
@@ -1138,15 +1175,18 @@ def build_bead_radial_quadratures(
         # A fractional ramp can mix odd components into the projected real
         # part, including at the self-paired positive axial Nyquist.
         _project_lateral_even_inplace(shifted)
-    peaks = None
-    if sign_images is not None:
-        axes = (1, 2, 3)
-        peaks = np.maximum(shifted.max(axis=axes), -shifted.min(axis=axes))
+    axes = (1, 2, 3)
+    peaks = np.maximum(shifted.max(axis=axes), -shifted.min(axis=axes))
     transformed = cast(_C128, rfftn(shifted, axes=(1, 2, 3)))
     del shifted
     x = np.arange(nx // 2 + 1, dtype=np.float64)[None, None, :]
     y = signed_fourier_indices(ny)[None, :, None]
     axial = signed_fourier_indices(z)[:, None, None]
+    radius = np.rint(np.hypot(x[0], y[0])).astype(np.int64)
+    rows, columns = np.nonzero(radius == nx // 8)
+    # A radial repair will replace the sign sample by the first axial pair.
+    sign_z = int(z > 1 and 0 < fix_radial_from <= nx // 8)
+    divisors = np.ones((p, rows.size), dtype=np.float64)
     if fractional:
         dx, dy, dz = residual
         transformed *= np.exp(2j * pi * (x * dx / nx + y * dy / ny + axial * dz / z))
@@ -1179,9 +1219,9 @@ def build_bead_radial_quadratures(
             _finite(sphere, "sphere divisor")
             if (sphere == 0).any():
                 raise OtfError("zero or unresolved continuum sphere divisor")
+            divisors[slot] = sphere[sign_z, rows, columns]
             transformed[slot] /= sphere
     _finite(transformed, "centered bead transform")
-    radius = np.rint(np.hypot(x[0], y[0])).astype(np.int64)
     radial = np.zeros((p, nx // 2 + 1, z), dtype=np.complex128)
     for r in range(nx // 2 + 1):
         selected = radius == r
@@ -1192,8 +1232,7 @@ def build_bead_radial_quadratures(
     for j in range(1, z // 2 + 1):
         value = (radial[:, :, j] + radial[:, :, z - j].conj()) / 2
         radial[:, :, j], radial[:, :, z - j] = value, value.conj()
-    if sign_images is not None and peaks is not None:
-        _refine_bead_sign_inplace(radial, sign_images, whole, peaks, radius, fix_radial_from)
+    _refine_bead_sign_inplace(radial, raw, slopes, center, peaks, rows, columns, sign_z, divisors)
     return radial
 
 
@@ -1595,9 +1634,6 @@ def prepare_bead_otf(
     center = locate_bead_center(images)
     images -= backgrounds.T[:, :, None, None]
     separated, phases = separate_bead_phase_quadratures(images)
-    sign_images = (
-        images if not compensate_bead and np.array_equal(center, np.rint(center)) else None
-    )
     del images
     radial = build_bead_radial_quadratures(
         separated,
@@ -1609,9 +1645,9 @@ def prepare_bead_otf(
         scalars["carrier_angle_rad"],
         compensate_bead,
         start,
-        sign_images,
+        array,
+        slopes if exposures is None else None,
     )
-    del sign_images
     # Repair r=0 first, then axial zero; source-safe flat aliases stay literal.
     if fix_axial_axis:
         dc = radial[0, 0, 0]
