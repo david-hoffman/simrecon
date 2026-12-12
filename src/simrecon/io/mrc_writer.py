@@ -14,7 +14,7 @@ import numpy as np
 from ..models import DatasetInfo, SimreconError, WriteReport
 from .metadata import resolved
 from .pixels import load_block
-from .priism import check_source
+from .priism import check_source, read_bytes
 
 CHUNK = 1024 * 1024
 LABEL = b"SIMrecon stack; axial scale unknown; see HDF5 metadata"
@@ -63,8 +63,15 @@ def header(info: DatasetInfo, extension_size: int) -> bytes:
             "header_unrepresentable", "Lateral cell lengths must fit positive finite float32"
         )
     packed = struct.pack("<2f", *lengths)
-    if any(v <= 0 for v in struct.unpack("<2f", packed)):
-        raise SimreconError("header_unrepresentable", "Lateral cell lengths underflow float32")
+    # Cell length and sampling have the same relative error. Even a positive
+    # subnormal can lose too much precision when rounded to float32.
+    if any(
+        abs(stored - length) > 1e-6 * length
+        for stored, length in zip(struct.unpack("<2f", packed), lengths, strict=True)
+    ):
+        raise SimreconError(
+            "header_unrepresentable", "Float32 cell lengths lose required sampling precision"
+        )
     if extension_size > 2**31 - 1:
         raise SimreconError(
             "header_unrepresentable", "HDF5 extension exceeds signed 32-bit storage"
@@ -91,7 +98,7 @@ def stage_metadata(path: Path, info: DatasetInfo) -> int:
     encoded = json.dumps(
         metadata(info), allow_nan=False, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
-    with h5py.File(path, "w") as container, info.source.open("rb") as source:
+    with h5py.File(path, "w") as container, info.source.open("rb", buffering=0) as source:
         group = container.create_group("simrecon")
         group.create_dataset("metadata_json", data=np.frombuffer(encoded, dtype=np.uint8))
         group.create_dataset(
@@ -103,7 +110,7 @@ def stage_metadata(path: Path, info: DatasetInfo) -> int:
         source.seek(1024)
         for start in range(0, info.extended_header_bytes, CHUNK):
             size = min(CHUNK, info.extended_header_bytes - start)
-            raw = source.read(size)
+            raw = read_bytes(source, size)
             if len(raw) != size:
                 raise SimreconError("source_changed", "Source extension shortened during reading")
             extension[start : start + size] = np.frombuffer(raw, dtype=np.uint8)
@@ -168,7 +175,7 @@ def write(destination: str | Path, info: DatasetInfo, *, block_planes: int = 1) 
         with staged.open("rb") as extension:
             shutil.copyfileobj(extension, output, CHUNK)
         output.write(b"\x00" * (padded - size))
-        with info.source.open("rb") as source:
+        with info.source.open("rb", buffering=0) as source:
             for start in range(0, info.stored_shape[0], block_planes):
                 block = load_block(
                     source, info, start, min(start + block_planes, info.stored_shape[0])

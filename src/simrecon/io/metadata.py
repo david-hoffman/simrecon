@@ -5,6 +5,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, NoReturn, cast
+from unicodedata import decimal
 
 from ..models import DatasetInfo, SimreconError
 
@@ -186,7 +187,8 @@ def harmonize(info: DatasetInfo, *, config: Mapping[str, object]) -> DatasetInfo
     wavelengths = {str(i): value for i, value in enumerate(slots) if value > 0}
     original_wavelengths = {str(i): value for i, value in enumerate(slots)}
     for channel, value in wavelength_overrides.items():
-        channel = str(int(channel))
+        # Normalize Unicode decimal digits without an integer conversion limit.
+        channel = "".join(str(decimal(digit)) for digit in channel).lstrip("0") or "0"
         provenance.append(
             {
                 "field": f"wavelengths_nm.{channel}",
