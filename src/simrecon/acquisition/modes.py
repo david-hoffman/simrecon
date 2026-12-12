@@ -400,7 +400,7 @@ class CameraCorrectionState:
             self.background[-1, -1] = self.background[-1, -2]
             self.slope[-1, -1] = 1
             append(self.sentinels, indices)
-        additive = _additive_camera(frame, self.background, self.slope, width)
+        additive = _additive_camera(frame, self.background, self.extra, self.slope, width)
         corrected, terms = _camera_products(
             frame,
             self.background,

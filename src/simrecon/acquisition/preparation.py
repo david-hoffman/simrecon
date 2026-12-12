@@ -517,8 +517,8 @@ def _finish_camera_frame(
     return math.fsum(memoryview(frame.ravel())) if total is None else total
 
 
-def _additive_plane(plane: FloatArray) -> bool:
-    """Prove that a plane is a sum of a row and a column, without rounding ties."""
+def _additive_plane(plane: FloatArray) -> bool | None:
+    """Certify a sum of a row and column, leaving rounding ties unresolved."""
     # An identical row difference alone is insufficient: a large first
     # column can hide a small mixed signal in the rounded subtraction.
     # Both reverse checks certify a zero TwoSum residual at every pixel.
@@ -527,23 +527,52 @@ def _additive_plane(plane: FloatArray) -> bool:
         if not np.array_equal(plane[-1] - plane[-1, 0], pattern):
             return False
         base = plane[:, :1]
-        return bool(
-            np.all(plane - base == pattern)
-            and np.all(plane - pattern == base)
-            and np.all(base + pattern == plane)
-        )
+        if not np.all(plane - base == pattern):
+            return False
+        if np.all(plane - pattern == base) and np.all(base + pattern == plane):
+            return True
+    return None
 
 
 def _additive_camera(
-    raw: FloatArray, background: FloatArray, slope: FloatArray, width: int
+    raw: FloatArray, background: FloatArray, extra: float, slope: FloatArray, width: int
 ) -> bool:
-    """Check additive support before common scales or offsets round."""
-    return (
-        width != -1
-        and _additive_plane(raw)
-        and bool(np.all(slope == slope[0, 0]))
-        and _additive_plane(background)
-    )
+    """Check mixed differences of the actual corrected plane before rounding."""
+    if width == -1:
+        return False
+    ny, nx = raw.shape
+    if ny == 1:
+        return True
+    if np.all(slope == slope[0, 0]):
+        if slope[0, 0] == 0:
+            return True
+        # A common slope and additive backgrounds preserve the answer
+        # for the raw counts. Unequal rounded differences disprove it.
+        state = _additive_plane(raw)
+        if state is not None and (
+            np.all(background == background[0, 0]) or _additive_plane(background)
+        ):
+            return state
+
+    # Even nonuniform maps can yield an additive image. The common alpha
+    # cancels, so compare exact products in units of 2**-2148.
+    offset = _dyadic(extra)
+
+    def corrected(y: int, x: int) -> int:
+        counts = _dyadic(raw[y, x]) - _dyadic(background[y, x]) - offset
+        return counts * _dyadic(slope[y, x])
+
+    origin = corrected(0, 0)
+    # Reject ordinary textured frames before visiting a whole row.
+    for y, x in ((ny - 1, nx - 1), (ny // 2, nx // 2)):
+        if corrected(y, x) - corrected(y, 0) != corrected(0, x) - origin:
+            return False
+    for y in range(1, ny):
+        first = corrected(y, 0)
+        for x in range(1, nx):
+            if corrected(y, x) - first != corrected(0, x) - origin:
+                return False
+    return True
 
 
 def _repeat_count(lines: FloatArray) -> int:
@@ -757,7 +786,7 @@ def prepare_bands(
                                 slope[-1, -1] = 1
                                 events.append((t, d, z, p))
                             additive[t, d, p, z] = _additive_camera(
-                                raw, camera_background, slope, width
+                                raw, camera_background, extra[t, d, p, z], slope, width
                             )
                             frame, terms = _camera_products(
                                 raw, camera_background, extra[t, d, p, z], slope, pixel_scale, width
