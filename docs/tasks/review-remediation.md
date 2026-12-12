@@ -262,3 +262,26 @@ belongs only to that snapshot.
   dense cancelling frames, multiple sine-window off exposures and large
   groups of frequencies. Earlier edge and camera operations and the final
   sum across different compensation weights still use finite precision.
+
+### Calibration invariance
+
+Candidate `453c6f0` passed 13 phases locally on Ubuntu 24.04.5 with 3,937
+tests and 49 warnings. Receipt SHA-256
+`b67f5a539ef6318ba4dc283fb2fb48427ce4e8baa4aaf242ef69c386e890538b`.
+The fourth bounded review accepted the unchanged tools. Independent D4
+retained the prior scientific checks, including 96 additional sine-window
+probes. It found two remaining changes in results when varying the calibration
+of a detector with no net counts. Those findings supersede the candidate.
+
+- A slope of 1.1 on all active bead pixels gave opposite sign decisions
+  depending on the slope of an unused pixel. In the periodic on/off case,
+  changing a slope at a pixel with raw equal to background let zero outside
+  power pass. The correction must retain the influence of actual signal
+  and leave supported noise and angle decisions unchanged at inactive sites.
+- The numerical author added four cases. A fourteenth independent blind B
+  accepted the 70-case file at SHA-256
+  `f4ed61b9f14c727cf4561aa52cbe5a24a2fc6a04edadff5ace6bb4aa12aea648`.
+  Two failures and two passing controls join 113 retained passes in the
+  pre-repair run. Frozen tests tree `68a1120efdc0408605a99908275f734682ab027a`.
+  The same optical and acquisition owners are responsible for preserving
+  the calibrated products in their respective decisions.
