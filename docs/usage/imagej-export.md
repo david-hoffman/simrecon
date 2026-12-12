@@ -1,6 +1,8 @@
 # Open all illumination settings in Fiji
 
-> **Current neutral API.** This guide remains applicable during CE01. Reconstruction and the former scientific APIs are temporarily unavailable; see the [C-equivalence rebuild roadmap](../plans/c-equivalence-roadmap.md). This operation performs no scientific correction, calibration, estimation or reconstruction.
+For reconstruction from acquisition data, see [`reconstruct_workflow`](c-workflow.md)
+or [`reconstruct_summary`](reconstruction-summary.md). The
+[former scientific APIs](../plans/c-equivalence-roadmap.md) remain retired.
 
 `export_imagej` makes one uncompressed, little-endian OME-BigTIFF viewing copy. OME means Open Microscopy Environment. Every orientation/phase pair becomes a separate series. Each series retains the actual time, channel, Z, Y and X dimensions. Settings never become acquired Z planes or time points.
 

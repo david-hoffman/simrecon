@@ -1,6 +1,9 @@
 # Raw acquisition declarations
 
-> **Current neutral API.** This guide remains applicable during CE01. Reconstruction and the former scientific APIs are temporarily unavailable; see the [C-equivalence rebuild roadmap](../plans/c-equivalence-roadmap.md). This operation performs no scientific correction, calibration, estimation or reconstruction.
+For reconstruction, see [`reconstruct_workflow`](c-workflow.md) for full
+diagnostics or [`reconstruct_summary`](reconstruction-summary.md) for the
+compact result. The [former scientific APIs](../plans/c-equivalence-roadmap.md)
+remain retired.
 
 `declare_acquisition` prepares an owned array and explicit metadata in memory.
 It preserves every sample's storage bytes while ordering only the declared
@@ -8,13 +11,10 @@ axes as time/channel/orientation/phase/z/y/x. It adds no absent dimensions.
 The [authorized contract](../contracts/raw-acquisition-declarations-v1.md)
 defines the supported declarations and stable error codes.
 
-This is a declaration foundation for structured illumination microscopy (SIM).
-It does not establish experimental correctness or reconstruction readiness.
-This boundary establishes no scientific reconstruction readiness. Physical
-correction, calibration, phase estimation and scientific parameter selection are
-retired during CE01 and require the C-equivalence rebuild contracts.
-The numbers below are synthetic labels, not proposed instrument settings or
-scientific tolerances.
+Declaring structured illumination microscopy (SIM) data checks the arrangement
+of samples. It does no correction, calibration or phase estimation. Check your
+experimental settings separately before reconstructing. The numbers below are
+synthetic labels.
 
 ## Declare a synthetic array
 
