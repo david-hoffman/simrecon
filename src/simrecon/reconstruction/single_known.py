@@ -10,6 +10,7 @@ import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from hashlib import sha256
 from math import cos, floor, hypot, isfinite
 from numbers import Real
@@ -183,8 +184,8 @@ def _builtin_integer(value: Any, name: str) -> int:
     return value
 
 
-def _scalar(value: Any, name: str, *, positive: bool = False) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+def _declared_scalar(value: Any, name: str, *, positive: bool = False) -> Any:
+    if isinstance(value, (bool, np.bool_, np.timedelta64)) or not isinstance(value, Real):
         _fail(name, "requires a nonboolean real scalar")
     original = value.item() if isinstance(value, np.generic) else value
     # This original-value comparison excludes NaN, infinity and excess magnitude
@@ -193,7 +194,21 @@ def _scalar(value: Any, name: str, *, positive: bool = False) -> float:
         _fail(name, "original value must be finite and within float32 magnitude")
     if positive and original <= 0:
         _fail(name, "requires a positive original value")
+    return original
+
+
+def _scalar(value: Any, name: str, *, positive: bool = False) -> float:
+    original = _declared_scalar(value, name, positive=positive)
     return _real(float(original), name, positive=positive)
+
+
+def _optics_value(value: Any, name: str) -> Any:
+    original = _declared_scalar(value, name, positive=True)
+    # NumPy longdouble and Fraction cannot be ordered directly. Preserve all
+    # significand bits for the joint aperture/immersion comparison.
+    if isinstance(original, np.floating):
+        return Fraction(*original.as_integer_ratio())
+    return original
 
 
 def _array_kind(value: Any, dtype: Any, name: str) -> NDArray[Any]:
@@ -415,9 +430,12 @@ def _boolean(value: Any, name: str) -> bool:
 
 
 def _parameter(value: Any, name: str, shape: tuple[int, ...], *, complex_ok: bool) -> Any:
-    if not isinstance(value, np.ndarray) or value.shape != shape:
+    if not issubclass(type(value), np.ndarray):
         _fail(name, f"requires a NumPy array of shape {shape}")
-    dtype = value.dtype
+    original = np.asarray(value)
+    if original.shape != shape:
+        _fail(name, f"requires a NumPy array of shape {shape}")
+    dtype = original.dtype
     if not (
         (dtype.kind in "iu" and dtype.itemsize in (1, 2, 4, 8))
         or (dtype.kind == "f" and dtype.itemsize in (2, 4, 8))
@@ -430,7 +448,6 @@ def _parameter(value: Any, name: str, shape: tuple[int, ...], *, complex_ok: boo
             else "requires a standard real dtype",
         )
     _extent(shape, 16 if complex_ok else 8)
-    original = np.asarray(value)
     _finite(original, name)
     bound = np.float64(_F32_MAX)
     for block in _blocks(original):
@@ -886,7 +903,7 @@ def _assemble(
                                 target = image[t, z, y, start:stop]
                                 np.add(target, contribution, out=target)
                                 _finite(target, "image accumulator float64")
-                                del contribution
+                                del contribution, samples
                             del ramp
                 del spatial
     with _operation("final image float32 conversion"):
@@ -1061,12 +1078,16 @@ def _reconstruct_single(
         wavelength = _integer(wavelength_nm, "wavelength_nm")
         if wavelength > 32767:
             _fail("wavelength_nm", "exceeds signed-short representation")
-        na = _scalar(numerical_aperture, "numerical_aperture", positive=True)
-        immersion = _scalar(immersion_index, "immersion_index", positive=True)
-        if not 1 <= immersion <= 2:
+        declared_na = _optics_value(numerical_aperture, "numerical_aperture")
+        # Diagnose conversion underflow in signature order, but use the
+        # unrounded declarations for the joint physical bound.
+        na = _real(float(declared_na), "numerical_aperture", positive=True)
+        declared_immersion = _optics_value(immersion_index, "immersion_index")
+        if not 1 <= declared_immersion <= 2:
             _fail("immersion_index", "requires [1,2]")
-        if na > min(2, immersion):
+        if declared_na > declared_immersion:
             _fail("numerical_aperture", "exceeds the physical optics domain")
+        immersion = _real(float(declared_immersion), "immersion_index", positive=True)
         w = _scalar(wiener, "wiener", positive=True)
         suppress = _boolean(suppress_singularities, "suppress_singularities")
         sr_bins = _scalar(suppression_radius_bins, "suppression_radius_bins")
@@ -1078,7 +1099,7 @@ def _reconstruct_single(
         taper = str.__str__(output_taper)
         if taper not in ("cosine", "none"):
             _fail("output_taper", "only cosine and none are supported")
-        increment = _scalar(wiener_increment, "wiener_increment")
+        increment = _declared_scalar(wiener_increment, "wiener_increment")
         if increment != 0:
             _fail("wiener_increment", "only numeric zero is supported")
         if power_taper_exponent is not None:
@@ -1087,7 +1108,7 @@ def _reconstruct_single(
             _fail("precise_taper", "only False is supported")
         if not _boolean(filter_overlaps, "filter_overlaps"):
             _fail("filter_overlaps", "only True is supported")
-        explode = _scalar(explode_factor, "explode_factor")
+        explode = _declared_scalar(explode_factor, "explode_factor")
         if explode != 1:
             _fail("explode_factor", "only numeric one is supported")
     with _operation("parameter validation/conversion"):
