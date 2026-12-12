@@ -72,3 +72,68 @@ prompt based. Model serving details, effort, response and token counts,
 cache, cost, total elapsed and owner wait are unknown. Attempts and corrections
 remain cumulative. Coverage follows PROJECT's approved behavior and independent
 risk review with advisory native percentages and all installed checks intact.
+
+- One nonblind review of the new precision and allocation changes supplemented
+  the original review. The 8 MiB full transfer on a 4 by 8 by 8 volume needed
+  652 validations for 651 queries on main. The public probe uses
+  `c_known_fixture.bands_from`, float32 arange reshaped to (1,1,3,4,8,8),
+  unit (2,16,128,128) full samples, increments 0.25 and 0.5, and `known` defaults.
+- The coordinator updated only filelock 4.2.1 to 4.5.1. Lock SHA-256
+  `aef54dc6d37b3427ea52ff1514eb07d866c62538b238d3c285be69b445400f5d`.
+  The online locked audit found no advisories in 29 packages. Earlier evidence
+  on the original lock failed with 30 advisories. Local recovery round trip
+  passed for staged B, original and working A, and an untracked file.
+- Two bounded workers covered verification/readiness (0fc3aa5, nine failing
+  cases before repair, 307 focused passes including PATH-only Java) and
+  diagnostic handling (b4d895b, eleven initial failures, 118 focused passes).
+  Full verification rejects any nonblank PYTEST_ADDOPTS. Ordinary pytest
+  retains it. Report freshness uses observed file identity, size and
+  nanosecond mtime at production and collection. This cannot authenticate a
+  producer. Source-free diagnostics depend on the pinned pytest rewrite hook.
+- Numerical A authored 23 cases and added a positive CE07 Nyquist case after
+  blind B1 review. Fresh B2 accepted 24 cases at 0d3c64a, SHA-256
+  `dde90aeae833a5335a1edfd46c35f7fb7873dbb6be8411ef103a6fd190d25e70`.
+  Baseline source-free result was 14 failures and 10 passes. D must assess
+  the numerical basis of any rejected fit. Boundary A wrote 31 cases and
+  addressed three typing errors and B1's axial and modulation gaps. Fresh B2
+  retained 28 of 34 cases and requested that six diagnostics also allow
+  an informative profile validation stage. No fixture or tolerance changed.
+- Focused Pyright initially missed installed packages under the sandbox.
+  Targeted checks used the selected interpreter with the dependencies visible.
+  Readiness and preflight passed in a separate local clone with the same two
+  pinned reader jars. The original checkout's previous reports stay in place.
+- Boundary B3 narrowed the remaining issue to punctuation in numeric stage
+  messages. B4 accepted the correction at 4d2e1b4, SHA-256
+  `cc17409679925b06a3bb9a6595b68f47fa4d579e0529441211a38fe42ddb4d27`.
+  The two blind authors had one and three review-driven corrections,
+  respectively. Six fresh B reviews total. No reported implementation exposure.
+  The resulting frozen tests tree is `07e48c0f15dc5dd83e83fcbf8ccd98a155c1a9d9`.
+  The contracts tree is `96a504d6a23d0dcec2f8cca27fba495999c79e69`.
+  Together, 48 failures, ten passes and one warning on the main product
+  tree became 58 passes with two dependency deprecations in local integration.
+- Six independent C assignments covered acquisition preparation and drift,
+  optical transfer, estimation and double reconstruction, single reconstruction,
+  scalar and workflow declarations, and file conversion. A transient reference
+  to a removed estimation variable failed integration and was repaired before
+  the passing focused rerun. The coordinator removed the disposable recovery
+  repositories and sampled file fixtures. The test clone is temporary. The
+  delivery evidence is retained outside the repository.
+- The four IO regressions and existing MRC suites passed (52 cases) along
+  with eight composition checks. Optics passed 363 selected cases. Single
+  precision passed 304, and scalar handling passed 738 existing cases. These
+  selections overlap other runs and have no additive coverage interpretation.
+  The 349-case integration pass included both regression files, workflow
+  failures, module migration, lifetimes and summary reconstruction. Later
+  refinements to the off-frame sum and final decreasing Wiener step require
+  the complete run on the committed bytes.
+- The original three public probes now reject both zero-divisor frames,
+  give the same positive 0.2177705493 bead side sample at either center, and
+  reject absent higher energy with and without an amplitude floor. For the
+  transfer comparison, initial preparation now uses a different arithmetic
+  order. Holding the prepared quadratures fixed instead (default_rng(0),
+  real then imaginary integers from -8 through 8, divided by 16) reduced
+  validations from 652 to one with 651 stencil evaluations and identical
+  image bytes. Weak references also showed the previous complex64 inverse
+  owner released before the next transform. Neither observation establishes
+  peak memory or latency for a full volume. The final handoff records the
+  gate and independent reviews against the exact committed tree.
