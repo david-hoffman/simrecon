@@ -1,0 +1,305 @@
+"""Public numerical decisions with algebraic controls independent of FFT roundoff."""
+
+from __future__ import annotations
+
+import re
+from math import pi, sin, sqrt
+from typing import Any
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+import simrecon as sr
+from c_acquisition_fixture import events, optics, options
+from c_estimation_fixture import dc_bands, estimate, rejection, unit_transfer
+from c_known_fixture import blank, known, table
+from c_workflow_oracle import constant_case
+from c_workflow_support import run
+
+
+def _prepare(raw: np.ndarray, acquisition: bool, **changes: Any) -> Any:
+    settings: dict[str, Any] = dict(
+        background=10, dxy_um=1, dz_um=0.5, norders=2, lateral_zoom=1, axial_zoom=1
+    )
+    settings.update(changes)
+    if acquisition:
+        return sr.prepare_acquisition_bands(raw, acquisition_mode="3d", **settings)
+    return sr.prepare_bands(raw, **settings)
+
+
+def _cancelling_frame() -> np.ndarray:
+    raw = np.full((1, 1, 3, 2, 16, 16), 100, dtype=np.int16)
+    raw[0, 0, 1, 0] = 10
+    raw[0, 0, 1, 0, 0, :3] = [11, 14, 5]
+    return raw
+
+
+@pytest.mark.parametrize("acquisition", [False, True])
+def test_additive_edges_preserve_singular_equalization_sum(acquisition: bool) -> None:
+    # The default overlapping edge strips add and subtract each update.
+    # (1+4-5)/512 stays zero, so the requested division is undefined.
+    error = sr.AcquisitionModeError if acquisition else sr.SimreconError
+    with pytest.raises(error, match="(?i)sum|equaliz|zero|divis"):
+        _prepare(_cancelling_frame(), acquisition)
+
+
+@pytest.mark.parametrize("acquisition", [False, True])
+def test_disabled_equalization_and_signed_sine_and_edge_sums(acquisition: bool) -> None:
+    raw = _cancelling_frame()
+    frame = (0, 0, 1, 0)
+    disabled = _prepare(raw, acquisition, equalize=False)
+    assert disabled.equalization_gains[frame] == 1
+    # Even a factor 11 in 1-norm per edge pass leaves norm <3. Allow 1024
+    # binary64 roundoffs at that scale for updates and the 256-term sum.
+    assert abs(disabled.frame_sums[frame]) < 4e-13
+
+    # Sine weights instead give a negative sum. Each 1D weight sum is csc(a).
+    a = pi / 32
+    total = sin(a) * (sin(a) + 4 * sin(3 * a) - 5 * sin(5 * a)) / 512
+    reference = 90 / (512 * sin(a) ** 2)
+    sine = _prepare(raw, acquisition, edge_pixels=-1)
+    assert_allclose(sine.frame_sums[frame], total, rtol=1e-12, atol=0)
+    assert_allclose(sine.equalization_gains[frame], reference / total, rtol=1e-12, atol=0)
+
+    raw[frame][0, 2] -= 1
+    signed = _prepare(raw, acquisition)
+    assert_allclose(signed.frame_sums[frame], -1 / 512, rtol=0, atol=4e-13)
+    assert_allclose(signed.equalization_gains[frame], -90 * 256, rtol=3e-10, atol=0)
+
+
+@pytest.mark.parametrize("acquisition", [False, True])
+@pytest.mark.parametrize("phases", [3, 5])
+def test_identical_phases_cancel_except_raw_nyquist(acquisition: bool, phases: int) -> None:
+    raw = np.full((2, 1, phases, 2, 10, 10), 100, dtype=np.int16)
+    raw[1, ..., ::2] += 1
+    raw[1, ..., 1::2] -= 1
+    result = _prepare(raw, acquisition, background=0, norders=(phases + 1) // 2, edge_pixels=0)
+    # Nonzero harmonics sum roots of unity to zero. The alternating component
+    # in time 1 survives in EVERY raw endpoint slot with unit coefficient.
+    expected = np.zeros((2, 1, phases, 2, 10, 6), dtype=complex)
+    expected[:, 0, 0, 0, 0, 0] = 100 * phases
+    expected[1, 0, :, 0, 0, -1] = 1
+    # 100 counts per phase after scaling, at most 5 phases. Allow 2048
+    # roundoffs per count for short transforms, phase weights and reductions.
+    assert_allclose(result.quadratures, expected, rtol=0, atol=1.2e-10)
+
+
+@pytest.mark.parametrize("phases", [3, 5])
+@pytest.mark.parametrize("floor", [False, True])
+def test_zero_higher_energy_rejects_before_workflow_amplitude_floor(
+    phases: int, floor: bool
+) -> None:
+    case = constant_case()
+    case.raw = np.full((1, 1, phases, 2, 2, 4), 100, dtype=np.int16)
+    case.acquisition["equalize"] = True
+    if floor:
+        case.carrier["amplitude_floors"] = np.array([0.25])
+    # Uniform in space too, so the retained raw endpoint contributes no energy.
+    # CE05 requires SY>0 at the known fit, before any amplitude adjustment.
+    with pytest.raises(sr.WorkflowError) as caught:
+        run(case)
+    error = caught.value
+    assert (error.code, error.stage) == ("workflow_operation", "estimation")
+    assert isinstance(error.__cause__, sr.ParameterEstimationError)
+    assert re.search(r"(?i)higher|\bSY\b|energy|regression|overlap", str(error.__cause__))
+
+
+def test_identical_phases_with_nyquist_energy_support_known_workflow_fit() -> None:
+    case = constant_case()
+    case.raw[...] = [101, 99, 101, 99]
+    case.acquisition["equalize"] = True
+    case.carrier.update(phase_start_angle_rad=pi, amplitude_floors=np.array([0.25]))
+    parameters = run(case).parameters
+    (fit,) = events(parameters, "evaluation")
+    # kx=-1/8 keeps +1/2 in the higher mask (3/8) but excludes it from
+    # the lower (5/8). The 16 spatial samples have lower 300/sqrt(2)
+    # and higher (-1)**x * (1+i)/sqrt(2) before the unit ramp.
+    # For these short sums allow 2048 binary64 roundoffs on scale 300
+    # (~7e-11 per overlap), hence <1e-9 relative error in either energy.
+    assert_allclose([fit["SX"], fit["SY"]], [720000, 16], rtol=1e-9, atol=0)
+    # The signed ramp sums to i-exp(i*pi/4)+1-exp(-i*pi/4) over x.
+    # Dividing the overlap error by 300/sqrt(2) permits 1e-12 absolute
+    # fit error. Unit normalization amplifies by at most 2/|a|, |a|>1e-3.
+    a = complex(-sqrt(2), 2 - sqrt(2)) / 1200
+    assert_allclose(parameters.raw_modulation, a, rtol=0, atol=1e-12)
+    assert_allclose(parameters.modulation, 0.25 * a / abs(a), rtol=0, atol=5e-10)
+
+
+def _combine(raw: np.ndarray) -> Any:
+    settings = options(
+        dxy_um=0.1, edge_pixels=10, equalize=True, combine_off_orders=np.array([1, 0])
+    )
+    return sr.prepare_acquisition_bands(
+        raw, off_exposures=raw[..., None, :, :].copy(), **settings, **optics(numerical_aperture=1)
+    )
+
+
+def test_constant_on_off_has_zero_outside_noise() -> None:
+    # C=trunc(2/.520)=3. DC is inside, ix=5 is outside. Every outside
+    # coefficient vanishes for the constant plane, including native Nyquist.
+    raw = np.ones((1, 1, 3, 1, 10, 10), dtype=np.int16)
+    with pytest.raises(sr.AcquisitionModeError, match="(?i)noise|statistic|zero"):
+        _combine(raw)
+
+
+def test_small_resolved_on_off_noise_is_positive() -> None:
+    raw = np.ones((1, 1, 3, 1, 10, 10), dtype=np.float32)
+    step = 2.0**-23
+    raw[..., 5, 5] += step
+    # One float32 step adds a flat-modulus spectrum. The stored endpoint has
+    # just one phase contribution, all other order-zero cells have three.
+    cells = [i for j in range(-4, 6) for i in range(6) if i * i + j * j > 9]
+    power = (step / 100) ** 2 * sum(1 if i == 5 else 9 for i in cells) / len(cells)
+    (combination,) = events(_combine(raw), "off-combination")
+    # Absolute coefficient errors of 2048 roundoffs per unit input sum
+    # are <2e-4 of the impulse, so 1e-3 covers power and averaging.
+    assert_allclose([combination["on_noise"], combination["off_noise"]], power, rtol=1e-3, atol=0)
+
+
+def test_unit_phase_ramp_preserves_singular_equal_energy() -> None:
+    # Two equal DC overlaps give SX=SY=4*(1/sqrt(2))**2. Rotation cannot
+    # change either energy, even when its rounded components are inexact.
+    carrier = np.array([[7 / 128, 0]])
+    rejection(
+        dc_bands(gain=1),
+        unit_transfer(),
+        carrier,
+        "(?i)equal|singular|energy|combined",
+        search_carriers=False,
+    )
+
+
+def test_unit_phase_ramp_retains_small_nonzero_energy_gap() -> None:
+    carrier = np.array([[7 / 128, 0]])
+    gain = 1 - 2.0**-40
+    result = estimate(dc_bands(gain=gain), unit_transfer(), carrier, search_carriers=False)
+    # Centered x labels -1 and 0 have equal weights. Forward uses SX alone,
+    # hence no amplification by the small gap in the combined estimate.
+    expected = gain * (1 + np.exp(-2j * pi * 7 / 128)) / 2
+    assert_allclose(result.raw_modulation, expected, rtol=0, atol=4e-14)
+
+
+def _within(shifts: list[int], width: int, **changes: Any) -> Any:
+    raw = np.zeros((1, 1, len(shifts), 1, 4, width), dtype=np.int16)
+    raw[0, 0, np.arange(len(shifts)), 0, 0, shifts] = 1
+    settings = options(storage_order="z-major", drift_within=True, **changes)
+    return sr.prepare_acquisition_bands(
+        raw, off_exposures=raw[..., None, :, :].copy(), **settings, **optics()
+    )
+
+
+def test_widely_spaced_clock_cubic_interpolates_or_reports_failure() -> None:
+    shifts = [0, 1, -1, 2]
+    end = 2**28
+    try:
+        result = _within(
+            shifts,
+            8,
+            fit_drift=True,
+            adjust_phases=True,
+            linespacing_um=100,
+            header_timestamps=np.repeat([0, 1, 2, end], 2),
+            header_phases_rad=np.repeat(np.arange(4) * pi / 2, 2),
+        )
+    except sr.AcquisitionModeError as error:
+        # CE06 §6.2 allows an unresolved solve. The diagnostic alone cannot
+        # establish its numerical cause, which needs independent review.
+        assert re.search("(?i)cubic|drift|fit|rank|precision|solve|factor", str(error))
+        return
+    # All frequencies pass, so each correlation is a translated impulse.
+    # A square cubic must hit all four samples. Newton interpolation gives
+    # t - 3t(t-1)/2 + c*t(t-1)(t-2). Compute c from exact integer products.
+    c = (4 - 2 * end + 3 * end * (end - 1)) / (2 * end * (end - 1) * (end - 2))
+    expected = np.column_stack((shifts, np.zeros(4)))
+    (fit,) = events(result, "cubic-fit")
+    # At the nodes the interpolation map is the identity. Allow 1e-10 pixel
+    # (far above short-transform error). A power-basis evaluation at end
+    # loses ~2**56 in cancellation and cannot by itself justify success.
+    assert_allclose(fit["evaluated_xy"], expected, rtol=0, atol=1e-10)
+    assert_allclose(result.exposure_displacements_pixels[0, 0, 0], expected, rtol=0, atol=1e-10)
+    # Scaling c3 by end keeps all coefficients O(1) in the Newton formula.
+    assert_allclose(
+        fit["coefficients"] * np.array([[1], [1], [end]]),
+        [[2.5 + 2 * c, 0], [-1.5 - 3 * c, 0], [end * c, 0]],
+        rtol=0,
+        atol=1e-9,
+    )
+
+
+def test_high_pass_resolves_weak_translated_correlations() -> None:
+    highpass = 2e8
+    result = _within([0, 1, 2], 4, drift_filter_fraction=highpass)
+    # Rd=25/26 exceeds the diagonal. For u=(r/(h*Rd))² < 1.4e-17,
+    # (1-exp(-u))² = u² with relative error <=u. At ix=1,iy=0 the
+    # square root of the cross modulus is 2/16 for these paired impulses.
+    scale = (2 / 16) * (0.25 / (highpass * (25 / 26))) ** 4
+    trace = events(result, "drift-correlation")
+    values = np.array([e["cross_spectrum"][0, 0, 1] for e in trace])
+    assert_allclose(values / scale, [1, -1j, -1], rtol=0, atol=1e-12)
+    # In units of scale, sum (ix²+iy²)² over the full grid is 216.
+    # The largest off-peak magnitude is 112, also the symmetric neighbor.
+    # A 1e-12 relative sum error thus moves the parabola by <1e-11 pixel.
+    assert_allclose(
+        result.exposure_displacements_pixels[0, 0, 0], [[0, 0], [1, 0], [2, 0]], rtol=0, atol=1e-11
+    )
+
+
+def _bead(raw: np.ndarray) -> Any:
+    return sr.prepare_bead_otf(
+        raw,
+        dxy_um=1,
+        dz_um=1,
+        linespacing_um=1,
+        wavelength_nm=500,
+        background_counts=0,
+        compensate_bead=False,
+    )
+
+
+@pytest.mark.parametrize("center", [7, 8])
+def test_bead_recentering_preserves_zero_cosine_sign_branch(center: int) -> None:
+    raw = np.zeros((3, 2, 16, 16), dtype=np.float32)
+    raw[:, 0, 8, center - 4 : center + 5 : 4] = [[21, 24, 21], [0, 19, 0], [0, 17, 0]]
+    result = _bead(raw)
+    # Q0 has mass 34 and peaks at center. After recentering C=2+14*cos(pi*kx/2)
+    # and S=sqrt(3)/3. Radius 2 contains 2,2,3 cells at kx=0,1,2:
+    # 2*16 + 2*2 - 3*12 = 0 exactly, so CE03 step 12 keeps positive phi.
+    # A 1e-12 absolute budget allows >8000 roundoffs on unit-normalized
+    # amplitudes for small transforms, centering and radial projection.
+    assert_allclose(result.quadratures[1:3, 2, 0], [0, sqrt(3) / 102], rtol=0, atol=1e-12)
+    assert 0 < result.quadrature_angles_rad[0] < pi / 2
+    assert result.transfer.samples[1, 2, 0].real < 0
+
+
+def test_bead_axial_projection_annihilates_centered_odd_cosine() -> None:
+    raw = np.zeros((3, 2, 16, 16), dtype=np.float32)
+    raw[:, 0, 8, 7:10] = [[0, 10, 4], [3, 11, 1], [3, 9, 1]]
+    # Q0=[2,10,2] centers exactly at x=8. C=[-1,0,1] transforms to a
+    # purely imaginary spectrum. Both Z=2 bins are self-conjugate, hence
+    # every projected C is zero while S has a positive central impulse.
+    with pytest.raises(sr.OtfError, match="(?i)angle|quadrature|cosine|singular|zero"):
+        _bead(raw)
+
+
+def test_direct_wiener_zero_at_third_time_rejects() -> None:
+    bands = blank(shape=(3, 1, 3, 6, 4, 4))
+    transfer = table(constant=True)
+    valid = known(bands, transfer, wiener=1, wiener_increment=-1 + 2.0**-40)
+    # Eight unit-scale roundoffs cover dividing by three and preincrements.
+    endpoint = dict(valid.resolved_settings)["effective_wiener"][-1]
+    assert_allclose(endpoint, 2.0**-40, rtol=0, atol=1e-15)
+    # CE06 §9 requires the last value w+increment to be strictly positive,
+    # independently of roundoff from three successive additions of -1/3.
+    with pytest.raises(sr.ReconstructionError, match="(?i)wiener|positive|increment"):
+        known(bands, transfer, wiener=1, wiener_increment=-1)
+
+
+def test_workflow_wiener_zero_at_third_time_is_configuration_error() -> None:
+    case = constant_case(times=3)
+    case.filtering.update(wiener=0.7, wiener_increment=-0.7 + 2.0**-40)
+    assert_allclose(run(case).effective_wiener[-1], 2.0**-40, rtol=0, atol=1e-15)
+    case.filtering["wiener_increment"] = -0.7
+    with pytest.raises(sr.WorkflowError) as caught:
+        run(case)
+    assert caught.value.code == "workflow_config"
