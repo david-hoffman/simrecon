@@ -464,6 +464,10 @@ def interpolate_radial_stencil(flat: _C128, k: int, u: float, t: float) -> compl
     lower, upper = _i32(i * k), _i32(_i32(i + 1) * k)
     offsets = [_address(_i32(base + z), flat.size) for base in (lower, upper) for z in (j, j1)]
     v00, v01, v10, v11 = (complex(flat[index]) for index in offsets)
+    # Read every vertex first. Rounding the weighted sum of a constant can
+    # otherwise create a spurious energy difference in the overlap fit.
+    if v00 == v01 == v10 == v11:
+        return v00
     return (1 - a) * ((1 - c) * v00 + c * v01) + a * ((1 - c) * v10 + c * v11)
 
 
@@ -517,9 +521,13 @@ def interpolate_full_stencil(
             base = _i32(zbase + _i32(row * x))
             for column in (i, i1):
                 vertices.append(complex(flat[_address(_i32(base + column), flat.size)]))
-    weights = ((1 - b) * (1 - a), (1 - b) * a, b * (1 - a), b * a)
-    value = (1 - c) * sum(w * cell for w, cell in zip(weights, vertices[:4], strict=True))
-    value += c * sum(w * cell for w, cell in zip(weights, vertices[4:], strict=True))
+    # A constant stencil still requires all eight addresses and reflection.
+    if all(cell == vertices[0] for cell in vertices):
+        value = vertices[0]
+    else:
+        weights = ((1 - b) * (1 - a), (1 - b) * a, b * (1 - a), b * a)
+        value = (1 - c) * sum(w * cell for w, cell in zip(weights, vertices[:4], strict=True))
+        value += c * sum(w * cell for w, cell in zip(weights, vertices[4:], strict=True))
     return value.conjugate() if reflected else value
 
 
