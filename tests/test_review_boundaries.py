@@ -443,3 +443,29 @@ def test_subnormal_slope_preserves_normal_camera_sums(acquisition: bool, equaliz
     # All six identical planes have unit gain, including when equalization runs.
     np.testing.assert_array_equal(bands.frame_sums, np.full((1, 1, 3, 2), 2.0**-975))
     np.testing.assert_array_equal(bands.equalization_gains, np.ones((1, 1, 3, 2)))
+
+
+@pytest.mark.parametrize("field", ["numerical_aperture", "bead_diameter_um", "background_counts"])
+def test_square_bead_bounds_apply_to_original_real_scalars(field: str) -> None:
+    """CE03 still requires physical declarations with cleanup and compensation off."""
+    raw = bead()
+    limit = Fraction(3, 2)
+    kwargs = settings(
+        numerical_aperture=limit,
+        immersion_index=limit,
+        bead_diameter_um=Fraction(0),
+        background_counts=Fraction(0),
+        compensate_bead=False,
+    )
+    control = sr.prepare_bead_otf(raw, **kwargs)
+    assert np.isfinite(control.transfer.samples).all()
+    if field == "numerical_aperture":
+        invalid = limit + Fraction(1, 2**60)
+        assert invalid > limit
+    else:
+        invalid = -Fraction(1, 2**1100)
+        assert invalid < 0
+    assert float(invalid) == float(kwargs[field])
+    kwargs[field] = invalid
+    with pytest.raises(sr.OtfError, match=r"\S"):
+        sr.prepare_bead_otf(raw, **kwargs)
