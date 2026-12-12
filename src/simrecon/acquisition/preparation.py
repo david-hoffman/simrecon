@@ -19,6 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ..models import SimreconError
+from ..optical_transfer import _reduce_root_cycles
 
 FloatArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
@@ -334,6 +335,48 @@ def _subtract_offsets(raw: FloatArray, background: FloatArray, extra: float) -> 
     return difference
 
 
+def _dyadic(value: float) -> int:
+    """Express a binary64 camera operand in units of 2**-1074."""
+    numerator, denominator = float(value).as_integer_ratio()
+    return numerator * ((1 << 1074) // denominator)
+
+
+class _SineSum:
+    """Group exact camera products at the roots of the half-sample window."""
+
+    def __init__(self, shape: tuple[int, ...], pixel_scale: float):
+        self.period = 4 * math.lcm(*shape)
+        self.divisor = 4 * (1 << 2148) * int(1 / pixel_scale)
+        self.groups: dict[int, int] = {}
+
+    def add(self, raw: FloatArray, background: FloatArray, extra: float, slope: FloatArray) -> None:
+        """Accumulate one exposure before any subsequent sentinel changes."""
+        ny, nx = raw.shape
+        sx, sy = self.period // (4 * nx), self.period // (4 * ny)
+        offset = _dyadic(extra)
+        for y, row in enumerate(raw):
+            a = (2 * y + 1) * sy
+            for x, value in enumerate(row):
+                if not offset and value == background[y, x]:
+                    continue
+                counts = _dyadic(value) - _dyadic(background[y, x]) - offset
+                weight = counts * _dyadic(slope[y, x])
+                if not weight:
+                    continue
+                b = (2 * x + 1) * sx
+                # 4 sin(a) sin(b) = 2 cos(a-b) - 2 cos(a+b).
+                for turn, sign in ((a - b, 1), (b - a, 1), (a + b, -1), (-a - b, -1)):
+                    t = turn % self.period
+                    self.groups[t] = self.groups.get(t, 0) + sign * weight
+
+    def __iter__(self) -> Iterator[float]:
+        """Evaluate the real sum after removing complete cycles exactly."""
+        reduced = _reduce_root_cycles(self.groups, self.period)
+        for turn, weight in reduced.items():
+            angle = self.period // 4 - min(turn, self.period - turn)
+            yield (weight / self.divisor) * math.sin(2 * math.pi * angle / self.period)
+
+
 def _weighted_product(value: float, weight: float, window: float) -> Iterator[float]:
     """Keep both parts of a camera product through any window multiplication."""
     product = weight * value
@@ -389,6 +432,7 @@ def _camera_products(
     width: int,
     *,
     multiple: bool = False,
+    sine_sum: _SineSum | None = None,
 ) -> tuple[FloatArray, Iterable[float] | None]:
     """Correct an owned raw plane and retain the terms of its signed sum."""
     corrected = _subtract_offsets(raw, background, extra)
@@ -419,6 +463,18 @@ def _camera_products(
     # cancel across planes.
     if not multiple and not corrected.min() < 0 < corrected.max():
         return corrected, None if width == -1 else memoryview(corrected.ravel())
+    if width == -1:
+        if sine_sum is None:
+            # Screen for cancellation using the ordinary summation error
+            # scale. Only the exact root reduction can establish a null.
+            np.copyto(magnitude, corrected)
+            apodize_frame_edges_inplace(magnitude, width)
+            peak = max(abs(corrected.min()), abs(corrected.max()))
+            if abs(magnitude.sum()) <= np.finfo(float).eps * raw.size**2 * peak:
+                sine_sum = _SineSum(raw.shape, pixel_scale)
+        if sine_sum is not None:
+            sine_sum.add(raw, background, extra, slope)
+            return corrected, sine_sum
     if (
         not multiple
         and exact_difference
@@ -461,6 +517,35 @@ def _finish_camera_frame(
     return math.fsum(memoryview(frame.ravel())) if total is None else total
 
 
+def _additive_plane(plane: FloatArray) -> bool:
+    """Prove that a plane is a sum of a row and a column, without rounding ties."""
+    # An identical row difference alone is insufficient: a large first
+    # column can hide a small mixed signal in the rounded subtraction.
+    # Both reverse checks certify a zero TwoSum residual at every pixel.
+    with np.errstate(over="ignore", invalid="ignore"):
+        pattern = plane[0] - plane[0, 0]
+        if not np.array_equal(plane[-1] - plane[-1, 0], pattern):
+            return False
+        base = plane[:, :1]
+        return bool(
+            np.all(plane - base == pattern)
+            and np.all(plane - pattern == base)
+            and np.all(base + pattern == plane)
+        )
+
+
+def _additive_camera(
+    raw: FloatArray, background: FloatArray, slope: FloatArray, width: int
+) -> bool:
+    """Check additive support before common scales or offsets round."""
+    return (
+        width != -1
+        and _additive_plane(raw)
+        and bool(np.all(slope == slope[0, 0]))
+        and _additive_plane(background)
+    )
+
+
 def _repeat_count(lines: FloatArray) -> int:
     """Find the number of identical blocks by removing prime factors of the length."""
     period = remaining = len(lines)
@@ -480,10 +565,18 @@ def _repeat_count(lines: FloatArray) -> int:
     return len(lines) // period
 
 
-def _lateral_transform(frames: FloatArray, dc: FloatArray | float | None = None) -> ComplexArray:
+def _lateral_transform(
+    frames: FloatArray,
+    dc: FloatArray | float | None = None,
+    additive: NDArray[np.bool_] | None = None,
+) -> ComplexArray:
     """Transform each plane, preserving known sums and exact periodic zeros."""
     spectrum = np.fft.rfft2(frames, axes=(-2, -1))
     _finite(spectrum, "lateral transform")
+    # Additive edges and equalization preserve f(y,x)=u(y)+v(x). Its
+    # transform has no coefficient with both frequency indices nonzero.
+    if additive is not None:
+        spectrum[additive, 1:, 1:] = 0
     # R identical blocks give a geometric sum of R roots of unity. Only
     # bins divisible by R survive, regardless of their amplitude.
     for index in np.ndindex(frames.shape[:-2]):
@@ -647,6 +740,7 @@ def prepare_bands(
             rows, noise = build_phase_separation_matrices(angles, orders, supplied)
             frames = np.empty(shape, dtype=np.float64)
             sums = np.empty(shape[:4], dtype=np.float64)
+            additive = np.empty(shape[:4], dtype=np.bool_)
             events: list[tuple[int, int, int, int]] = []
             for t in range(t_count):
                 for d in range(directions):
@@ -662,6 +756,9 @@ def prepare_bands(
                                 camera_background[-1, -1] = camera_background[-1, -2]
                                 slope[-1, -1] = 1
                                 events.append((t, d, z, p))
+                            additive[t, d, p, z] = _additive_camera(
+                                raw, camera_background, slope, width
+                            )
                             frame, terms = _camera_products(
                                 raw, camera_background, extra[t, d, p, z], slope, pixel_scale, width
                             )
@@ -689,7 +786,7 @@ def prepare_bands(
                     dc = sums[t, d]
                     if equalize:
                         dc = sums[0 if equalize_time else t, 0, 0, : 1 if equalize_z else z_count]
-                    lateral_fft = _lateral_transform(frames[t, d], dc)
+                    lateral_fft = _lateral_transform(frames[t, d], dc, additive[t, d])
                     separated = np.empty((slots, z_count, y, x // 2 + 1), dtype=np.complex128)
                     _separate_into(separated, lateral_fft, rows[d], uniform=not supplied)
                     _finite(separated, "phase separation transform")

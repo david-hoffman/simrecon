@@ -49,11 +49,13 @@ from .layout import (
     zoom,
 )
 from .preparation import (
+    _additive_camera,
     _camera_products,
     _camera_scales,
     _finish_camera_frame,
     _lateral_transform,
     _separate_into,
+    _SineSum,
     build_phase_separation_matrices,
 )
 
@@ -383,7 +385,8 @@ class CameraCorrectionState:
         width: int,
         *,
         multiple: bool = False,
-    ) -> tuple[Array, Iterable[float] | None]:
+        sine_sum: _SineSum | None = None,
+    ) -> tuple[Array, Iterable[float] | None, bool]:
         """Return a corrected (Y,X) frame and its sum terms; raw stays unchanged.
 
         Exact -1 at the raw bottom-right copies its left neighbor and changes
@@ -397,7 +400,8 @@ class CameraCorrectionState:
             self.background[-1, -1] = self.background[-1, -2]
             self.slope[-1, -1] = 1
             append(self.sentinels, indices)
-        return _camera_products(
+        additive = _additive_camera(frame, self.background, self.slope, width)
+        corrected, terms = _camera_products(
             frame,
             self.background,
             self.extra,
@@ -405,24 +409,48 @@ class CameraCorrectionState:
             self.pixel_scale,
             width,
             multiple=multiple,
+            sine_sum=sine_sum,
         )
+        return corrected, terms, additive
 
     def _load_off(
         self, target: Array, exposures: Array, indices: tuple[int, int, int, int], width: int
-    ) -> float:
+    ) -> tuple[float, bool]:
         """Sum the off exposures into a zeroed frame before applying edges."""
         if len(exposures) == 1:
-            target[:], single = self.load(exposures[0], (*indices, 0), width)
-            return _finish_camera_frame(target, width, self.sum_scale, single)
+            target[:], single, additive = self.load(exposures[0], (*indices, 0), width)
+            return _finish_camera_frame(target, width, self.sum_scale, single), additive
+        if width == -1:
+            # The off exposures may cancel one another even if each one
+            # alone has one sign. Avoid storing root groups if the full
+            # corrected range proves otherwise. Sentinel repair only copies
+            # existing counts/backgrounds and sets the corner slope to one.
+            low = math.fsum((exposures.min(), -self.background.max(), -self.extra))
+            high = math.fsum((exposures.max(), -self.background.min(), -self.extra))
+            can_cancel = bool(low < 0 < high or self.slope.min() < 0)
+            sine_sum = _SineSum(target.shape, self.pixel_scale) if can_cancel else None
+            for e, exposure in enumerate(exposures):
+                corrected, _, _ = self.load(
+                    exposure, (*indices, e), width, multiple=can_cancel, sine_sum=sine_sum
+                )
+                target += corrected
+            return _finish_camera_frame(target, width, self.sum_scale, sine_sum), False
+
+        additive = True
 
         def add(e: int) -> Iterable[float]:
-            corrected, terms = self.load(exposures[e], (*indices, e), width, multiple=True)
+            nonlocal additive
+            corrected, terms, plane_additive = self.load(
+                exposures[e], (*indices, e), width, multiple=True
+            )
+            additive = additive and plane_additive
             assert terms is not None
             target[...] += corrected
             return terms
 
         terms = chain.from_iterable(add(e) for e in range(len(exposures)))
-        return _finish_camera_frame(target, width, self.sum_scale, terms)
+        total = _finish_camera_frame(target, width, self.sum_scale, terms)
+        return total, additive
 
 
 def equalize_frame_sums_inplace(
@@ -884,16 +912,20 @@ def _prepare_acquisition_bands(
                 for z in range(nz):
                     on = np.empty((phases, ny, nx))
                     off = None if not n else np.zeros((phases, ny, nx))
+                    on_additive = np.empty(phases, dtype=np.bool_)
+                    off_additive = np.empty(phases, dtype=np.bool_)
                     for p in range(phases):
                         if off is not None:
                             assert off_exposures is not None and off_sums is not None
-                            off_sums[t, d, p, z] = camera._load_off(
+                            off_sums[t, d, p, z], off_additive[p] = camera._load_off(
                                 off[p], off_exposures[t, d, p, z], (t, d, z, p), width
                             )
                         # Off loads above use the previous on offset. Updating it
                         # here preserves carry across phase/z/direction/time.
                         camera.extra = 0.0 if extras is None else float(extras[t, d, p, z])
-                        on[p], terms = camera.load(images[t, d, p, z], (t, d, z, p, n), width)
+                        on[p], terms, on_additive[p] = camera.load(
+                            images[t, d, p, z], (t, d, z, p, n), width
+                        )
                         sums[t, d, p, z] = _finish_camera_frame(
                             on[p], width, camera.sum_scale, terms
                         )
@@ -923,12 +955,12 @@ def _prepare_acquisition_bands(
                             share_z=equalize_z,
                             share_time=equalize_time,
                         )
-                    on_fft = _lateral_transform(on, on_dc)
+                    on_fft = _lateral_transform(on, on_dc, on_additive)
                     del on
                     off_fft = None
                     if off is not None:
                         assert off_dc is not None
-                        off_fft = _lateral_transform(off, off_dc)
+                        off_fft = _lateral_transform(off, off_dc, off_additive)
                     del off
                     if drift_within and two_d:
                         assert off_fft is not None and na is not None and wave is not None
