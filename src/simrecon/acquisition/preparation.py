@@ -9,7 +9,9 @@ Only root-facade exports are supported public APIs.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import chain
 from numbers import Integral, Real
 from typing import Any
 
@@ -314,18 +316,60 @@ def _camera_scales(alpha: float) -> tuple[float, float]:
     return math.ldexp(0.5, exponent), 2 * fraction
 
 
+def _subtract_offsets(raw: FloatArray, background: FloatArray, extra: float) -> None:
+    """Retain the low part of the first subtraction when applying an offset."""
+    if extra == 0:
+        raw -= background
+        return
+    # TwoSum on raw and -background. A later offset can cancel the entire
+    # rounded difference. Reuse raw for the two operands' combined residual.
+    difference = raw - background
+    part = difference - raw
+    raw -= difference - part
+    part += background
+    raw -= part
+    difference -= extra
+    raw += difference
+
+
+def _camera_products(
+    raw: FloatArray,
+    background: FloatArray,
+    extra: float,
+    slope: FloatArray,
+    pixel_scale: float,
+    *,
+    multiple: bool = False,
+) -> tuple[FloatArray, Iterable[float]]:
+    """Correct an owned raw plane and retain the terms of its signed sum."""
+    _subtract_offsets(raw, background, extra)
+    weights = np.multiply(slope, pixel_scale, order="C")
+    corrected = weights * raw
+    _finite(corrected, "camera correction")
+    values = memoryview(corrected.ravel())
+    # A single one-sign plane cannot cancel. Multiple off exposures can
+    # cancel across planes, even if each has only one sign. Unit slopes
+    # require only the exact power-of-two scaling in either case.
+    if (not multiple and not corrected.min() < 0 < corrected.max()) or np.all(slope == 1):
+        return corrected, values
+    # Fused multiply-add recovers the rounding error of each product.
+    # Include both parts in one accurate reduction, even across exposures.
+    factors = zip(memoryview(raw.ravel()), memoryview(weights.ravel()), values, strict=True)
+    terms = chain.from_iterable((p, math.fma(x, y, -p)) for x, y, p in factors)
+    return corrected, terms
+
+
 def _finish_camera_frame(
-    frame: FloatArray, width: int, scale: float, *, total: float | None = None
+    frame: FloatArray, width: int, scale: float, terms: Iterable[float]
 ) -> float:
     """Complete scaling and edges in place and return the resulting sum."""
     if width == -1:
         frame *= scale
         apodize_frame_edges_inplace(frame, width)
-        return math.fsum(frame.flat)
+        return math.fsum(memoryview(frame.ravel()))
     # Every additive edge update is paired with its exact opposite, even
     # across overlapping strips. Sum before the two writes round separately.
-    if total is None:
-        total = math.fsum(frame.flat)
+    total = math.fsum(terms)
     frame *= scale
     apodize_frame_edges_inplace(frame, width)
     return total * scale
@@ -498,7 +542,9 @@ def prepare_bands(
                 for d in range(directions):
                     for z in range(z_count):
                         for p in range(phases):
-                            raw = np.array(images[t, d, p, z], dtype=np.float64, copy=True)
+                            raw = np.array(
+                                images[t, d, p, z], dtype=np.float64, copy=True, order="C"
+                            )
                             # The corner sentinel changes owned camera maps for
                             # every later load in t,d,z,p order, not just this frame.
                             if raw[-1, -1] == -1:
@@ -506,11 +552,11 @@ def prepare_bands(
                                 camera_background[-1, -1] = camera_background[-1, -2]
                                 slope[-1, -1] = 1
                                 events.append((t, d, z, p))
-                            frame = (
-                                pixel_scale * slope * (raw - camera_background - extra[t, d, p, z])
+                            frame, terms = _camera_products(
+                                raw, camera_background, extra[t, d, p, z], slope, pixel_scale
                             )
-                            _finite(frame, "camera correction")
-                            sums[t, d, p, z] = _finish_camera_frame(frame, width, sum_scale)
+                            sums[t, d, p, z] = _finish_camera_frame(frame, width, sum_scale, terms)
+                            del terms
                             _finite(frame, "edge operation")
                             frames[t, d, p, z] = frame
             _finite(sums, "frame sums")

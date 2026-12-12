@@ -8,6 +8,7 @@ See docs/architecture/reconstruction-walkthrough.md#selected-acquisition-extensi
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import numpy as np
 
@@ -312,33 +313,30 @@ def estimate_between_direction_drift(
     return result
 
 
-def _interpolation_coefficients(relative: Array, rhs: Array) -> Array:
-    """Expand the three nonconstant Lagrange terms of a four-point cubic."""
-    coefficients = np.zeros((3, 2))
-    for i, a in enumerate(relative):
-        b, c = np.delete(relative, i)
-        # The cardinal polynomial of sample a is t(t-b)(t-c)/[a(a-b)(a-c)].
-        denominator = a * (a - b) * (a - c)
-        if denominator == 0:
-            raise AcquisitionModeError("cubic interpolation denominator underflowed")
-        powers = np.array([b * c, -(b + c), 1.0])
-        coefficients += powers[:, None] * rhs[i] / denominator
-    return coefficients
+def _cubic_coefficients(relative: Array, rhs: Array) -> list[list[Fraction]]:
+    """Solve the two unweighted regressions exactly for the binary64 inputs."""
+    # Widely separated clocks can lose entire columns in floating-point QR.
+    # Only three powers are fitted, so accumulate [A.T @ A | A.T @ rhs]
+    # as a fixed 3 by 5 rational system, including every repeated observation.
+    system = [[Fraction() for _ in range(5)] for _ in range(3)]
+    for timestamp, (dx, dy) in zip(relative, rhs, strict=True):
+        time = Fraction(float(timestamp))
+        row = (time, time**2, time**3, Fraction(float(dx)), Fraction(float(dy)))
+        for i in range(3):
+            for j in range(5):
+                system[i][j] += row[i] * row[j]
 
-
-def _interpolate_cubic(relative: Array, displacement: Array, evaluation: Array) -> Array:
-    """Evaluate the four-point cubic without cancellation in the power basis."""
-    # Each factor product is exactly zero or one at the sample knots, even
-    # when the last timestamp is much larger than the others.
-    nodes = np.concatenate(([0.0], relative))
-    evaluated = np.zeros((len(evaluation), 2))
-    for i, node in enumerate(nodes):
-        a, b, c = np.delete(nodes, i)
-        factors = (evaluation - a) / (node - a)
-        factors *= (evaluation - b) / (node - b)
-        factors *= (evaluation - c) / (node - c)
-        evaluated += factors[:, None] * displacement[i]
-    return evaluated
+    # Full column rank makes the Gram matrix positive definite, hence all
+    # three pivots are nonzero without any numerical threshold or pivoting.
+    for i in range(3):
+        pivot = system[i][i]
+        system[i] = [entry / pivot for entry in system[i]]
+        for j in range(3):
+            if j != i:
+                factor = system[j][i]
+                for k in range(5):
+                    system[j][k] -= factor * system[i][k]
+    return [row[3:] for row in system]
 
 
 def fit_cubic_drift_inplace(
@@ -371,9 +369,9 @@ def fit_cubic_drift_inplace(
     Notes
     -----
     Subtract samples[0] from sample entries 1 onward; fit powers 1,2,3 to
-    displacement-displacement[0] by interpolation at four samples or unweighted
-    QR for larger designs, without a fitted constant. Then subtract
-    the current samples[0] from each evaluation entry in sequence. If vectors
+    displacement-displacement[0] by unweighted least squares, without a fitted
+    constant. Then subtract the current samples[0] from each evaluation entry
+    in sequence. If vectors
     alias, evaluation[0] sets that shared origin to zero, so later entries are
     not shifted twice. A distinct 3D header-prefix view stays mutated for later
     times; the caller subtracts measured direction midpoints after this fit.
@@ -393,20 +391,24 @@ def fit_cubic_drift_inplace(
     rhs = displacement[1:] - displacement[0]
     finite(matrix, "cubic power design")
     finite(rhs, "cubic displacement differences")
-    if n == 4:
-        coefficients = _interpolation_coefficients(relative, rhs)
-    else:
-        q, r = np.linalg.qr(matrix, mode="reduced")
-        coefficients = np.linalg.solve(r, q.T @ rhs)
+    if not matrix[:, 2].any():
+        raise AcquisitionModeError("cubic power design underflowed")
+    exact = _cubic_coefficients(relative, rhs)
+    coefficients = np.array(exact, dtype=np.float64)
     finite(coefficients, "cubic coefficients")
     for i in range(len(evaluation)):
         evaluation[i] -= samples[0]
-    if n == 4:
-        evaluated = _interpolate_cubic(relative, displacement, evaluation)
-    else:
-        evaluation_design = np.column_stack((evaluation, evaluation**2, evaluation**3))
-        finite(evaluation_design, "cubic evaluation powers")
-        evaluated = displacement[0] + evaluation_design @ coefficients
+    # Rounding the coefficients before evaluation can lose the entire
+    # displacement at a distant timestamp. Round only the final prediction.
+    origin = [Fraction(float(value)) for value in displacement[0]]
+    evaluated = np.empty((len(evaluation), 2))
+    c1, c2, c3 = exact
+    for i, timestamp in enumerate(evaluation):
+        time = Fraction(float(timestamp))
+        for axis in range(2):
+            evaluated[i, axis] = float(
+                origin[axis] + time * (c1[axis] + time * (c2[axis] + time * c3[axis]))
+            )
     finite(evaluated, "cubic evaluated displacement")
     event(
         trace,
