@@ -8,7 +8,7 @@ docs/architecture/reconstruction-walkthrough.md#axes-units-and-fourier-conventio
 """
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import wraps
@@ -985,7 +985,58 @@ def _reduce_root_cycles(groups: dict[int, int], period: int) -> dict[int, int]:
     return groups
 
 
-_BINARY64_SCALE = 1 << 1074
+# The validated counts are binary32-exact and gains are binary64. Each
+# edge pass introduces at most one further factor of the largest (power of
+# two) denominator of the ten binary64 weights used by the bead operator.
+_COUNT_SCALE = 1 << 149
+_GAIN_SCALE = 1 << 1074
+_EDGE_RATIOS = tuple(((1 - sin((k + 0.5) * pi / 20)) / 2).as_integer_ratio() for k in range(10))
+_EDGE_SCALE = max(d for _, d in _EDGE_RATIOS)
+_EDGE_UNITS = tuple(n * (_EDGE_SCALE // d) for n, d in _EDGE_RATIOS)
+_SIGN_SCALE = _COUNT_SCALE * _GAIN_SCALE * _EDGE_SCALE**2
+
+
+def _bead_sign_rows(source: NDArray[Any], slopes: _F64 | None) -> Iterator[list[int]]:
+    """Replay count times gain and the fixed edges in exact integer units.
+
+    Preserve the product at every detector site until Fourier terms cancel.
+    Only row storage is needed. Vertical changes all use the same initial
+    difference, then each horizontal difference uses the updated endpoints.
+    """
+    ny, nx = source.shape
+
+    def counts(iy: int) -> list[int]:
+        row = [0] * nx
+        for ix in np.flatnonzero(source[iy]).tolist():
+            value = float(source[iy, ix])
+            if iy == ny - 1 and ix == nx - 1 and value < 0:
+                value = float(source[iy, ix - 1])
+            n, d = value.as_integer_ratio()
+            gain = _GAIN_SCALE
+            if slopes is not None:
+                a, b = float(slopes[iy, ix]).as_integer_ratio()
+                gain = a * (_GAIN_SCALE // b)
+            row[ix] = n * (_COUNT_SCALE // d) * gain
+        return row
+
+    top, bottom = counts(0), counts(ny - 1)
+    vertical = [b - a for a, b in zip(top, bottom, strict=True)]
+    for iy in range(ny):
+        row = top if iy == 0 else bottom if iy == ny - 1 else counts(iy)
+        opposite = ny - 1 - iy
+        weight = (_EDGE_UNITS[iy] if iy < 10 else 0) - (
+            _EDGE_UNITS[opposite] if opposite < 10 else 0
+        )
+        for ix, delta in enumerate(vertical):
+            row[ix] = row[ix] * _EDGE_SCALE + weight * delta
+        horizontal = row[-1] - row[0]
+        # The literal Y-based subtraction may land in either padding column.
+        padded = [v * _EDGE_SCALE for v in row] + [0, 0]
+        for k, units in enumerate(_EDGE_UNITS):
+            change = units * horizontal
+            padded[k] += change
+            padded[ny - 1 - k] -= change
+        yield padded[:nx]
 
 
 def _bead_phase_residues(
@@ -998,27 +1049,21 @@ def _bead_phase_residues(
 
     Replay one validated plane at a time before constant background
     subtraction. The map offset, including any spatial variation, is the
-    same across phases and cancels in every nonzero phase order. The edge
-    operator is linear, so a common slope can also be applied after summing.
+    same across phases and cancels in every nonzero phase order.
     """
     groups: dict[float, dict[int, int]] = {s: {} for *_, s in steps}
     terms = [(sx, sy, sz, origin, groups[s]) for sx, sy, sz, origin, s in steps]
     for iz, source in enumerate(raw):
-        plane = np.array(source, dtype=np.float64, copy=True)
-        if plane[-1, -1] < 0:
-            plane[-1, -1] = plane[-1, -2]
-        if slopes is not None:
-            plane *= slopes
-        apodize_bead_edges_inplace(plane)
         # X>=8 makes every lateral frequency at X//8 nonzero. Subtracting
         # a constant exactly keeps uniform backgrounds out of the inner sum.
-        reference = float(plane[0, 0])
-        num, den = reference.as_integer_ratio()
-        baseline = num * (_BINARY64_SCALE // den)
-        for iy, row in enumerate(plane):
-            for ix in np.flatnonzero(row != reference).tolist():
-                numerator, denominator = float(row[ix]).as_integer_ratio()
-                amplitude = numerator * (_BINARY64_SCALE // denominator) - baseline
+        baseline = 0
+        for iy, row in enumerate(_bead_sign_rows(source, slopes)):
+            if iy == 0:
+                baseline = row[0]
+            for ix, value in enumerate(row):
+                amplitude = value - baseline
+                if not amplitude:
+                    continue
                 for sx, sy, sz, origin, group in terms:
                     turn = (ix * sx + iy * sy + iz * sz - origin) % period
                     turn = min(turn, period - turn)
@@ -1043,7 +1088,7 @@ def _bead_sign_sum(exposures: list[dict[int, int]], slot: int, period: int, coun
     # The polynomial is real. Measure its cosine angles from the nearest
     # quarter turn so that the real part of either imaginary unit is exact.
     return fsum(
-        (weight / _BINARY64_SCALE) * sin(2 * pi * ((period // 4 - min(t, period - t)) / period))
+        (weight / _SIGN_SCALE) * sin(2 * pi * ((period // 4 - min(t, period - t)) / period))
         for t, weight in reduced.items()
     ) / (4 * p * count)
 
@@ -1073,10 +1118,6 @@ def _refine_bead_sign_inplace(
             by_weights.setdefault(tuple(divisors[slot].tolist()), []).append(slot)
     if not by_weights:
         return
-    scale = 1.0
-    if slopes is not None and np.all(slopes == slopes[0, 0]):
-        scale = float(slopes[0, 0])
-        slopes = None
     # A binary64 center is a rational number. Its extra powers of two
     # enlarge the cycle period, without allocating an array of that length.
     (cx, dx), (cy, dy), (cz, dz) = (float(c).as_integer_ratio() for c in center)
@@ -1100,7 +1141,7 @@ def _refine_bead_sign_inplace(
         exposures = [_bead_phase_residues(image, slopes, steps, period) for image in raw]
         for slot in slots:
             # Only cells sharing a divisor can cancel before compensation.
-            value = scale * fsum(
+            value = fsum(
                 _bead_sign_sum([e[s] for e in exposures], slot, period, len(steps)) / s
                 for s in exposures[0]
             )
