@@ -199,25 +199,22 @@ def main() -> int:
         read_stderr=True,
     )
     if java is not None:
-        properties = dict(
-            re.findall(
-                r"^\s*(java\.(?:version|vendor|runtime.version))\s*=\s*(.*?)\s*$",
-                java,
-                re.MULTILINE,
-            )
-        )
+        fields = ("java.version", "java.vendor", "java.runtime.version")
+        properties = {}
+        for line in java.splitlines():
+            key, separator, value = line.partition("=")
+            key = key.strip()
+            if separator and key in fields:
+                properties[key] = value.strip()
         print(
             "Java: expected=21.0.7; "
-            + "; ".join(
-                f"{key} = {properties.get(key, 'unreported')}"
-                for key in ("java.version", "java.vendor", "java.runtime.version")
-            )
+            + "; ".join(f"{key} = {properties.get(key) or 'unreported'}" for key in fields)
         )
         if properties.get("java.version") != "21.0.7":
             check.fail(
                 "Java",
                 "wrong version",
-                properties.get("java.version", "unreported java.version"),
+                properties.get("java.version") or "unreported java.version",
                 "Select JDK 21.0.7; see docs/operations/bootstrap.md",
             )
     check_python(check, root, setup)

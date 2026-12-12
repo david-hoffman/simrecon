@@ -144,6 +144,39 @@ def test_environment_disabling_flags_fail_explicitly(flag: str) -> None:
     assert "should not run" not in result.stdout
 
 
+@pytest.mark.parametrize("entry", ["module", "embedded", "environment"])
+def test_optimized_pytest_rejected_before_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    source = tmp_path / "test_optimized.py"
+    source.write_text(
+        "print('COLLECTION_STARTED')\n"
+        "def test_failure():\n"
+        "    assert False, 'real failure'  # SOURCE_ONLY_ASSERTION\n"
+    )
+    arguments = ["-q", "-s", str(source)]
+    if entry == "environment":
+        monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+        result = execute("pytest", *arguments, cwd=tmp_path)
+    elif entry == "embedded":
+        program = "import pytest, sys; sys.exit(pytest.main(sys.argv[1:]))"
+        result = execute("python", "-OO", "-c", program, *arguments, cwd=tmp_path)
+    else:
+        result = execute("python", "-O", "-m", "pytest", *arguments, cwd=tmp_path)
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
+    assert "assertions" in output and "-O" in output and "PYTHONOPTIMIZE" in output
+    assert "COLLECTION_STARTED" not in output
+    assert "SOURCE_ONLY_" not in output
+
+
+def test_optimized_python_without_pytest_preserves_flags_and_status() -> None:
+    program = "import sys; print('OPTIMIZE', sys.flags.optimize); sys.exit(7)"
+    result = execute("python", "-O", "-c", program)
+    assert result.returncode == 7
+    assert "OPTIMIZE 1" in result.stdout
+
+
 @pytest.mark.parametrize("mode", ["command", "module", "script"])
 def test_literal_disabling_flags_after_program_boundary_are_preserved(
     tmp_path: Path, mode: str

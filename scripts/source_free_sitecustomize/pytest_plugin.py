@@ -17,6 +17,11 @@ from _pytest.python import importtestmodule
 @pytest.hookimpl(wrapper=True)
 def pytest_load_initial_conftests(early_config: pytest.Config) -> Generator[None]:
     """Disable assertion rewriting before conftest and test modules are imported."""
+    if sys.flags.optimize:
+        raise pytest.UsageError(
+            "Source-free pytest requires plain assertions, which optimized Python removes. "
+            "Run without -O or -OO and unset PYTHONOPTIMIZE."
+        )
     # Pytest installs its rewriter before loading PYTEST_PLUGINS. Changing the parsed
     # assertion mode alone would still expose expressions in embedded pytest runs.
     hook = early_config.pluginmanager.rewrite_hook
