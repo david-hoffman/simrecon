@@ -65,21 +65,52 @@ def test_python_subprocess_inherits_source_free_diagnostics(tmp_path: Path) -> N
     assert "SOURCE_ONLY_" not in result.stdout + result.stderr
 
 
-def test_pytest_failure_and_warning_retain_identity_without_source(tmp_path: Path) -> None:
+@pytest.mark.parametrize("entry", ["pytest", "module", "embedded", "child"])
+def test_pytest_failure_and_warning_retain_identity_without_source(
+    tmp_path: Path, entry: str
+) -> None:
     source = tmp_path / "test_failure.py"
     source.write_text(
         "import warnings\n"
         "def test_diagnostic():\n"
         "    warnings.warn('PYTEST_WARNING_03', UserWarning) # SOURCE_ONLY_PYTEST_WARNING_03\n"
-        "    assert False # SOURCE_ONLY_PYTEST_FAILURE_03\n"
+        "    local_only = 'LOCAL_ONLY_PYTEST_03'\n"
+        "    assert 'ASSERT_ONLY_PYTEST_03' == '' # SOURCE_ONLY_PYTEST_FAILURE_03\n"
+        "def test_diagnostic_passes():\n"
+        "    pass\n"
+        "def test_unselected():\n"
+        "    raise RuntimeError('unexpected selection')\n"
     )
-    result = execute("pytest", "-q", "--tb=long", "--showlocals", str(source))
+    arguments = [
+        "-q",
+        "-k",
+        "diagnostic",
+        "--tb=long",
+        "--full-trace",
+        "--showlocals",
+        "--assert=rewrite",
+        str(source),
+    ]
+    if entry == "pytest":
+        result = execute("pytest", *arguments)
+    elif entry == "module":
+        result = execute("python", "-m", "pytest", *arguments)
+    else:
+        program = (
+            "import pytest, sys; sys.exit(pytest.main(sys.argv[1:]))"
+            if entry == "embedded"
+            else "import subprocess, sys; "
+            "sys.exit(subprocess.call([sys.executable, '-m', 'pytest', *sys.argv[1:]]))"
+        )
+        result = execute("python", "-c", program, *arguments)
     assert result.returncode == 1
     output = result.stdout + result.stderr
-    assert f"{source}:4: AssertionError" in output
+    assert f"{source}:5: AssertionError" in output
     assert f"{source}:3: UserWarning: PYTEST_WARNING_03" in output
-    assert "1 failed" in output
+    assert "1 failed, 1 passed, 1 deselected" in output
     assert "SOURCE_ONLY_" not in output
+    assert "ASSERT_ONLY_" not in output
+    assert "LOCAL_ONLY_" not in output
 
 
 def test_syntax_error_and_exception_chain_do_not_render_source(tmp_path: Path) -> None:

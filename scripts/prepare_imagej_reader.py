@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -128,7 +127,7 @@ def acquire(cache: Path, item: ReaderInput) -> dict[str, Any]:
 
 
 def java_identity() -> dict[str, Any]:
-    """Require the selected working JDK and retain reported properties."""
+    """Require the selected working JDK and retain only its identity fields."""
     selected = os.environ.get("SIMRECON_JAVA")
     executable = shutil.which(selected if selected is not None else "java")
     if executable is None:
@@ -144,12 +143,18 @@ def java_identity() -> dict[str, Any]:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"Java identity failed for {executable}: {error}") from error
-    output = result.stdout + result.stderr
-    properties = dict(re.findall(r"^\s*([\w.]+)\s*=\s*(.*?)\s*$", output, re.MULTILINE))
+    # Java may echo environment options and arbitrary user properties on either stream.
+    properties = {}
+    for stream in (result.stdout, result.stderr):
+        for line in stream.splitlines():
+            key, separator, value = line.partition("=")
+            key = key.strip()
+            if separator and key in ("java.version", "java.vendor", "os.name", "os.arch"):
+                properties[key] = value.strip()
     if result.returncode or properties.get("java.version") != JAVA_VERSION:
         raise ValueError(
             f"Require Java {JAVA_VERSION}; status {result.returncode}, "
-            f"observed {properties.get('java.version', 'unknown')}: {output}"
+            f"observed {properties.get('java.version') or 'unknown'}"
         )
     if not properties.get("java.vendor") or not properties.get("os.name"):
         raise ValueError("Java identity omitted vendor or platform")
@@ -163,21 +168,23 @@ def java_identity() -> dict[str, Any]:
         try:
             probe = subprocess.run(
                 [executable, str(source)],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 timeout=JAVA_TIMEOUT_SECONDS,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ValueError(f"Java source launcher failed: {error}") from error
-        if probe.returncode or probe.stdout != "simrecon-jdk-source-launcher":
-            raise ValueError(f"Java source launcher failed ({probe.returncode}): {probe.stderr}")
+        if probe.returncode:
+            raise ValueError(f"Java source launcher failed: status {probe.returncode}")
+        if probe.stdout != "simrecon-jdk-source-launcher":
+            raise ValueError("Java source launcher failed: unexpected output")
     return {
         "executable": executable,
         "version": properties["java.version"],
         "vendor": properties["java.vendor"],
         "platform": {"os_name": properties["os.name"], "os_arch": properties.get("os.arch")},
-        "version_output": output,
         "source_launcher_checked": True,
     }
 
