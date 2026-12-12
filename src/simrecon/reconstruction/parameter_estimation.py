@@ -23,7 +23,7 @@ from typing import Any, cast
 import numpy as np
 from numpy.typing import NDArray
 
-from ..acquisition.layout import _COMPACT_CAPTURE, _capture_policy, _scalar_tuple
+from ..acquisition.layout import _COMPACT_CAPTURE, _capture_policy, _optics_value, _scalar_tuple
 from ..acquisition.layout import integer as _acquisition_integer
 from ..acquisition.layout import scalar as _acquisition_scalar
 from ..acquisition.modes import (
@@ -1168,7 +1168,9 @@ def _estimate_parameters(
             raise ParameterEstimationError("wavelength_nm exceeds 32767")
         na = resolve_scalar(numerical_aperture, "numerical_aperture", positive=True)
         index = resolve_scalar(immersion_index, "immersion_index", positive=True)
-        if not 1 <= index <= 2 or na > min(2, index):
+        declared_na = _optics_value(numerical_aperture)
+        declared_index = _optics_value(immersion_index)
+        if not 1 <= declared_index <= 2 or not 0 < declared_na <= declared_index:
             raise ParameterEstimationError(
                 "numerical_aperture/immersion_index outside optical domain"
             )

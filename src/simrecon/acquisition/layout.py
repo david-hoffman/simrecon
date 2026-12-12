@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -107,6 +108,16 @@ def scalar(value: Any, name: str, *, positive: bool = False) -> float:
     if abs(result) > F32_MAX:
         raise AcquisitionModeError(f"{name} exceeds float32 magnitude")
     return result
+
+
+def _optics_value(value: Any) -> Any:
+    """Make a validated optical declaration comparable at its original precision."""
+    if issubclass(type(value), np.generic):
+        value = np.generic.item(value)
+        # longdouble can survive item() and cannot order directly with Fraction.
+        if isinstance(value, np.floating):
+            return Fraction(*value.as_integer_ratio())
+    return value
 
 
 def finite(value: Any, name: str) -> None:

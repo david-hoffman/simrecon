@@ -27,7 +27,7 @@ from scipy.fft import ifftn
 
 import simrecon
 
-from ..acquisition.layout import _COMPACT_CAPTURE, ModeEvent, _capture_policy, event
+from ..acquisition.layout import _COMPACT_CAPTURE, ModeEvent, _capture_policy, _optics_value, event
 from ..acquisition.layout import integer as _acquisition_integer
 from ..acquisition.layout import scalar as _acquisition_scalar
 from ..acquisition.modes import (
@@ -1157,9 +1157,11 @@ def _reconstruct_known(
             raise ReconstructionError("wavelength_nm exceeds signed-short representation")
         na = resolve_scalar(numerical_aperture, "numerical_aperture", positive=True)
         immersion = resolve_scalar(immersion_index, "immersion_index", positive=True)
-        if not 1 <= immersion <= 2:
+        declared_na = _optics_value(numerical_aperture)
+        declared_immersion = _optics_value(immersion_index)
+        if not 1 <= declared_immersion <= 2:
             raise ReconstructionError("immersion_index must lie in [1,2]")
-        if na > min(2, immersion):
+        if not 0 < declared_na <= declared_immersion:
             raise ReconstructionError("numerical_aperture exceeds caller physical domain")
         w = resolve_scalar(wiener, "wiener", positive=True)
         increment = _acquisition_scalar(wiener_increment, "wiener_increment")
