@@ -377,8 +377,13 @@ class CameraCorrectionState:
         self.sentinels: list[tuple[int, int, int, int, int]] = []
 
     def load(
-        self, raw: Array, indices: tuple[int, int, int, int, int], *, multiple: bool = False
-    ) -> tuple[Array, Iterable[float]]:
+        self,
+        raw: Array,
+        indices: tuple[int, int, int, int, int],
+        width: int,
+        *,
+        multiple: bool = False,
+    ) -> tuple[Array, Iterable[float] | None]:
         """Return a corrected (Y,X) frame and its sum terms; raw stays unchanged.
 
         Exact -1 at the raw bottom-right copies its left neighbor and changes
@@ -393,23 +398,29 @@ class CameraCorrectionState:
             self.slope[-1, -1] = 1
             append(self.sentinels, indices)
         return _camera_products(
-            frame, self.background, self.extra, self.slope, self.pixel_scale, multiple=multiple
+            frame,
+            self.background,
+            self.extra,
+            self.slope,
+            self.pixel_scale,
+            width,
+            multiple=multiple,
         )
 
     def _load_off(
         self, target: Array, exposures: Array, indices: tuple[int, int, int, int], width: int
     ) -> float:
         """Sum the off exposures into a zeroed frame before applying edges."""
+        if len(exposures) == 1:
+            target[:], single = self.load(exposures[0], (*indices, 0), width)
+            return _finish_camera_frame(target, width, self.sum_scale, single)
 
         def add(e: int) -> Iterable[float]:
-            corrected, terms = self.load(exposures[e], (*indices, e), multiple=len(exposures) > 1)
+            corrected, terms = self.load(exposures[e], (*indices, e), width, multiple=True)
+            assert terms is not None
             target[...] += corrected
             return terms
 
-        if width == -1:
-            for e in range(len(exposures)):
-                add(e)
-            return _finish_camera_frame(target, width, self.sum_scale, ())
         terms = chain.from_iterable(add(e) for e in range(len(exposures)))
         return _finish_camera_frame(target, width, self.sum_scale, terms)
 
@@ -882,7 +893,7 @@ def _prepare_acquisition_bands(
                         # Off loads above use the previous on offset. Updating it
                         # here preserves carry across phase/z/direction/time.
                         camera.extra = 0.0 if extras is None else float(extras[t, d, p, z])
-                        on[p], terms = camera.load(images[t, d, p, z], (t, d, z, p, n))
+                        on[p], terms = camera.load(images[t, d, p, z], (t, d, z, p, n), width)
                         sums[t, d, p, z] = _finish_camera_frame(
                             on[p], width, camera.sum_scale, terms
                         )

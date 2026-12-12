@@ -264,7 +264,8 @@ def build_phase_separation_matrices(
 def _sine_weights(length: int) -> FloatArray:
     """Use the same argument for reflected pixels so opposite counts cancel."""
     indices = np.arange(length)
-    return np.sin(np.pi * (np.minimum(indices, length - 1 - indices) + 0.5) / length)
+    half = np.sin(np.pi * (np.arange((length + 1) // 2) + 0.5) / length)
+    return half[np.minimum(indices, length - 1 - indices)]
 
 
 def apodize_frame_edges_inplace(frame: FloatArray, width: int) -> None:
@@ -332,25 +333,50 @@ def _subtract_offsets(raw: FloatArray, background: FloatArray, extra: float) -> 
     return difference
 
 
+def _weighted_product(value: float, weight: float, window: float) -> Iterator[float]:
+    """Keep both parts of a camera product through any window multiplication."""
+    product = weight * value
+    residual = math.fma(weight, value, -product)
+    if window == 1:
+        yield product
+        yield residual
+    else:
+        for part in (product, residual):
+            weighted = window * part
+            yield weighted
+            yield math.fma(window, part, -weighted)
+
+
 def _signed_camera_terms(
-    raw: FloatArray, background: FloatArray, extra: float, weights: FloatArray
+    raw: FloatArray,
+    background: FloatArray,
+    extra: float,
+    weights: FloatArray,
+    tiny: NDArray[np.bool_],
+    pixel_scale: float,
+    sine: bool,
 ) -> Iterator[float]:
     """Stream products and their low parts without storing residual planes."""
-    for x, b, w in zip(
-        memoryview(raw.ravel()), background.flat, memoryview(weights.ravel()), strict=True
-    ):
+    ny, nx = raw.shape
+    wy, wx = (_sine_weights(ny).tolist(), _sine_weights(nx).tolist()) if sine else ([], [])
+    inputs = zip(
+        memoryview(raw.ravel()),
+        background.flat,
+        memoryview(weights.ravel()),
+        tiny.flat,
+        strict=True,
+    )
+    for index, (x, b, w, scale_counts) in enumerate(inputs):
+        scale = pixel_scale if scale_counts else 1.0
+        window = wy[index // nx] * wx[index % nx] if sine else 1.0
         for offset in (float(b), extra):
             if offset:
                 difference = x - offset
                 residual = math.fsum((x, -offset, -difference))
                 if residual:
-                    product = w * residual
-                    yield product
-                    yield math.fma(w, residual, -product)
+                    yield from _weighted_product(scale * residual, w, window)
                 x = difference
-        product = w * x
-        yield product
-        yield math.fma(w, x, -product)
+        yield from _weighted_product(scale * x, w, window)
 
 
 def _camera_products(
@@ -359,46 +385,87 @@ def _camera_products(
     extra: float,
     slope: FloatArray,
     pixel_scale: float,
+    width: int,
     *,
     multiple: bool = False,
-) -> tuple[FloatArray, Iterable[float]]:
+) -> tuple[FloatArray, Iterable[float] | None]:
     """Correct an owned raw plane and retain the terms of its signed sum."""
     corrected = _subtract_offsets(raw, background, extra)
-    weights = np.multiply(slope, pixel_scale, order="C")
+    # With unit slopes and a single exact subtraction only the common
+    # power-of-two scale remains. Both reverse checks make the TwoSum
+    # residual identically zero, even for a signed frame.
+    if (
+        width != -1
+        and extra == 0
+        and np.all(slope == 1)
+        and np.array_equal(raw - corrected, background)
+        and np.array_equal(corrected + background, raw)
+    ):
+        corrected *= pixel_scale
+        return corrected, memoryview(corrected.ravel())
+    # Scaling a tiny slope first can underflow even when the final pixel
+    # is normal. Apply the exact power of two to the counts in that case.
+    with np.errstate(under="ignore"):
+        weights = np.multiply(slope, pixel_scale, order="C")
+    tiny = np.abs(weights) < np.finfo(np.float64).tiny
+    if tiny.any():
+        np.copyto(weights, slope, where=tiny)
+        np.multiply(corrected, pixel_scale, out=corrected, where=tiny)
     corrected *= weights
     _finite(corrected, "camera correction")
     # A single one-sign plane cannot cancel. Multiple off exposures can
-    # cancel across planes. Uncorrected counts need only dyadic scaling.
-    if (not multiple and not corrected.min() < 0 < corrected.max()) or (
-        extra == 0 and not background.any() and np.all(slope == 1)
-    ):
-        return corrected, memoryview(corrected.ravel())
-    return corrected, _signed_camera_terms(raw, background, float(extra), weights)
+    # cancel across planes.
+    if not multiple and not corrected.min() < 0 < corrected.max():
+        return corrected, None if width == -1 else memoryview(corrected.ravel())
+    return corrected, _signed_camera_terms(
+        raw, background, float(extra), weights, tiny, pixel_scale, width == -1
+    )
 
 
 def _finish_camera_frame(
-    frame: FloatArray, width: int, scale: float, terms: Iterable[float]
+    frame: FloatArray, width: int, scale: float, terms: Iterable[float] | None
 ) -> float:
     """Complete scaling and edges in place and return the resulting sum."""
-    if width == -1:
-        frame *= scale
-        apodize_frame_edges_inplace(frame, width)
-        return math.fsum(memoryview(frame.ravel()))
     # Every additive edge update is paired with its exact opposite, even
-    # across overlapping strips. Sum before the two writes round separately.
-    total = math.fsum(terms)
+    # across overlapping strips. The signed sine terms already contain the
+    # window, distributed over off exposures by linearity.
+    total = None if terms is None else math.fsum(terms) * scale
     frame *= scale
     apodize_frame_edges_inplace(frame, width)
-    return total * scale
+    return math.fsum(memoryview(frame.ravel())) if total is None else total
+
+
+def _repeat_count(lines: FloatArray) -> int:
+    """Find the number of identical blocks by removing prime factors of the length."""
+    period = remaining = len(lines)
+    divisor = 2
+    while remaining > 1:
+        if divisor * divisor > remaining:
+            divisor = remaining
+        if remaining % divisor:
+            divisor += 1
+            continue
+        remaining //= divisor
+        shorter = period // divisor
+        if lines[0, 0] == lines[shorter, 0] and np.array_equal(
+            lines[: period - shorter], lines[shorter:period]
+        ):
+            period = shorter
+    return len(lines) // period
 
 
 def _lateral_transform(frames: FloatArray, dc: FloatArray | float | None = None) -> ComplexArray:
-    """Transform each plane, preserving known sums and exact constant-plane zeros."""
+    """Transform each plane, preserving known sums and exact periodic zeros."""
     spectrum = np.fft.rfft2(frames, axes=(-2, -1))
     _finite(spectrum, "lateral transform")
-    constant = frames.min(axis=(-2, -1)) == frames.max(axis=(-2, -1))
-    spectrum[constant, 1:, :] = 0
-    spectrum[constant, 0, 1:] = 0
+    # R identical blocks give a geometric sum of R roots of unity. Only
+    # bins divisible by R survive, regardless of their amplitude.
+    for index in np.ndindex(frames.shape[:-2]):
+        plane, transformed = frames[index], spectrum[index]
+        for lines, bins in ((plane, transformed), (plane.T, transformed.T)):
+            repeats = _repeat_count(lines)
+            if repeats > 1:
+                bins[np.arange(len(bins)) % repeats != 0] = 0
     if dc is not None:
         spectrum[..., 0, 0] = dc
     return spectrum
@@ -570,7 +637,7 @@ def prepare_bands(
                                 slope[-1, -1] = 1
                                 events.append((t, d, z, p))
                             frame, terms = _camera_products(
-                                raw, camera_background, extra[t, d, p, z], slope, pixel_scale
+                                raw, camera_background, extra[t, d, p, z], slope, pixel_scale, width
                             )
                             sums[t, d, p, z] = _finish_camera_frame(frame, width, sum_scale, terms)
                             del terms
