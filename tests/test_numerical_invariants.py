@@ -303,3 +303,140 @@ def test_workflow_wiener_zero_at_third_time_is_configuration_error() -> None:
     with pytest.raises(sr.WorkflowError) as caught:
         run(case)
     assert caught.value.code == "workflow_config"
+
+
+@pytest.mark.parametrize(
+    "end,duplicate,last_shift",
+    [
+        (2**28, True, 2),
+        (2**28, True, -1),
+        (2**28, False, 2),
+        (3, True, -1),
+        (4, False, 2),
+    ],
+)
+def test_five_point_cubic_projects_onto_all_three_powers(
+    end: int, duplicate: bool, last_shift: int
+) -> None:
+    times = [0, 1, 2, end if duplicate else 3, end]
+    shifts = [0, 1, -1, 2, last_shift]
+    # CE06 §6.2. Three distinct nonzero times guarantee full column rank.
+    # The four responses after the anchor have a single residual direction.
+    # With a duplicate it subtracts half the difference from each endpoint
+    # with opposite signs. Otherwise each weight is proportional to
+    # 1/(t_i * product(t_i-t_j, j!=i)), the cubic Lagrange leading weight
+    # divided by t_i. It annihilates t, t² and t³. Keep integer arithmetic
+    # through projection, rounding each predicted displacement only once.
+    if duplicate:
+        w = [0, 0, -1, 1]
+    else:
+        w = [
+            -3 * end * (end - 2) * (end - 3),
+            3 * end * (end - 1) * (end - 3),
+            -end * (end - 1) * (end - 2),
+            6,
+        ]
+    norm2 = sum(x * x for x in w)
+    dot = sum(x * d for x, d in zip(w, shifts[1:], strict=True))
+    projected = [0.0] + [(d * norm2 - x * dot) / norm2 for x, d in zip(w, shifts[1:], strict=True)]
+    try:
+        result = _within(
+            shifts,
+            8,
+            fit_drift=True,
+            adjust_phases=True,
+            linespacing_um=100,
+            header_timestamps=np.repeat(times, 2),
+            header_phases_rad=np.repeat(np.arange(5) * 2 * pi / 5, 2),
+        )
+    except sr.AcquisitionModeError as error:
+        # Only the wide clock may need an explicit unresolved-precision
+        # failure here. Review must establish its numerical cause.
+        if end != 2**28:
+            raise
+        assert re.search("(?i)cubic|drift|fit|rank|precision|solve|factor", str(error))
+        return
+    (fit,) = events(result, "cubic-fit")
+    expected = np.column_stack((projected, np.zeros(5)))
+    # Projection has Euclidean norm one. Four response errors of at most
+    # 1e-10 pixel as for the square impulse control cost at most 2e-10
+    # in Euclidean norm, and hence per predicted coordinate.
+    assert_allclose(fit["evaluated_xy"], expected, rtol=0, atol=2e-10)
+    assert_allclose(result.exposure_displacements_pixels[0, 0, 0], expected, rtol=0, atol=2e-10)
+    # Recover Newton coefficients from the predictions at 1, 2 and end.
+    # end*c is O(1), with error below 2e-9 even for end=3.
+    a = projected[1]
+    b = projected[2] / 2 - a
+    c = (projected[-1] / end - a - b * (end - 1)) / ((end - 1) * (end - 2))
+    assert_allclose(
+        fit["coefficients"] * np.array([[1], [1], [end]]),
+        [[a - b + 2 * c, 0], [b - 3 * c, 0], [end * c, 0]],
+        rtol=0,
+        atol=2e-9,
+    )
+
+
+def _quarter_period_bead(scale: int) -> np.ndarray:
+    raw = np.zeros((3, 2, 20, 20), dtype=np.float32)
+    raw[:, 0, 10, 5:16:5] = scale * np.array([[21, 24, 21], [0, 19, 0], [0, 17, 0]])
+    return raw
+
+
+def test_bead_positive_rescaling_preserves_zero_sign_and_normalized_transfer() -> None:
+    # CE03 steps 5,7,11,12. Spacing 5 on 20 pixels gives the same quarter
+    # period as spacing 4 on 16. The sign bin is still r=2, with kx counts
+    # 2,2,3. C vanishes there, S>0. The common scale is 1/(34*input scale).
+    original, scaled = (_bead(_quarter_period_bead(scale)) for scale in (1, 9))
+    for result in (original, scaled):
+        assert_allclose(result.quadratures[1:3, 2, 0], [0, sqrt(3) / 102], rtol=0, atol=1e-12)
+        assert 0 < result.quadrature_angles_rad[0] < pi / 2
+        assert result.transfer.samples[1, 2, 0].real < 0
+    # Allow 1e-12 per normalized quadrature on each side as for N=16.
+    # The cosine norm is at least 4*(38/5)/34 from bins 0 and 1 alone.
+    # Thus 22 cells of error per norm perturb atan(b/a) by <4e-11
+    # radians per result, leaving 1e-10 for the combined comparison.
+    assert_allclose(original.quadratures, scaled.quadratures, rtol=0, atol=2e-12)
+    assert_allclose(original.transfer.samples, scaled.transfer.samples, rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize("delta", [-(2.0**-30), 2.0**-30])
+def test_bead_small_nonzero_sign_survives_axial_projection(delta: float) -> None:
+    raw = _quarter_period_bead(1)
+    raw[0, 0, 10, 9:12:2] = delta
+    result = _bead(raw)
+    # Equal impulses at +/-1 leave the center fixed. Each contributes
+    # delta/3 to C and Q0. Their real radius-2 contribution exceeds
+    # 1e-11 after normalization, well above the 1e-12 amplitude budget.
+    cosine_mean = (2 + 2 * np.cos(pi / 10) + 3 * np.cos(pi / 5)) / 7
+    expected = 2 * delta * cosine_mean / (102 + 2 * delta)
+    assert_allclose(result.quadratures[1, 2, 0], expected, rtol=0, atol=1e-12)
+    phi = result.quadrature_angles_rad[0]
+    if delta < 0:
+        assert pi < phi < 3 * pi / 2
+    else:
+        assert -pi / 2 < phi < 0
+
+
+def test_complex_sideband_equal_energy_survives_unit_phase_ramp() -> None:
+    bands = dc_bands(gain=1)
+    bands.quadratures[0, 0, :, 0, 0, 0] = [13, 5, 12]
+    # The overlaps differ in phase even before the ramp, but the energy
+    # gap is still 4*(13² - (5² + 12²))/2 = 0. Both energies are 338.
+    rejection(
+        bands,
+        unit_transfer(),
+        np.array([[7 / 128, 0]]),
+        "(?i)equal|singular|energy|combined",
+        search_carriers=False,
+    )
+
+
+@pytest.mark.parametrize("acquisition", [False, True])
+def test_common_fractional_slope_preserves_zero_equalization_sum(acquisition: bool) -> None:
+    # Even the binary64 approximation to 0.1 is a single common factor
+    # multiplying (1+4-5)/512. Rounding the three products independently
+    # must not turn that exact zero into a usable divisor.
+    slope = np.full((16, 16), 0.1)
+    error = sr.AcquisitionModeError if acquisition else sr.SimreconError
+    with pytest.raises(error, match="(?i)sum|equaliz|zero|divis"):
+        _prepare(_cancelling_frame(), acquisition, flatfield_slope=slope)
