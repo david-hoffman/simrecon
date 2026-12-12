@@ -440,3 +440,156 @@ def test_common_fractional_slope_preserves_zero_equalization_sum(acquisition: bo
     error = sr.AcquisitionModeError if acquisition else sr.SimreconError
     with pytest.raises(error, match="(?i)sum|equaliz|zero|divis"):
         _prepare(_cancelling_frame(), acquisition, flatfield_slope=slope)
+
+
+@pytest.mark.parametrize("side", [2, 16])
+@pytest.mark.parametrize("acquisition", [False, True])
+def test_symmetric_sine_corners_preserve_exact_sum_cancellation(
+    side: int, acquisition: bool
+) -> None:
+    raw = np.full((1, 1, 3, 2, side, side), 100, dtype=np.int16)
+    frame = (0, 0, 1, 0)
+    plane = raw[frame]
+    plane.fill(10)
+    plane[0, 0], plane[0, -1], plane[-1, 0] = 11, 14, 5
+    # Every corner has weight s² by sin(pi-a)=sin(a). The reference has
+    # total weight 1/s². A single count below background at the remaining
+    # corner therefore supplies a valid signed divisor.
+    s = sin(pi / (2 * side))
+    plane[-1, -1] = 9
+    valid = _prepare(raw, acquisition, edge_pixels=-1)
+    # Allow for modest cancellation (absolute sum 11 times the result),
+    # high-angle sine rounding and the at most 256-term reference sum.
+    assert_allclose(valid.frame_sums[frame], -(s**2) / (2 * side**2), rtol=2e-12, atol=0)
+    assert_allclose(valid.equalization_gains[frame], -90 / s**4, rtol=2e-12, atol=0)
+    # Removing that count leaves (1+4-5)*s²/(2*side²), exactly zero.
+    plane[-1, -1] = 10
+    error = sr.AcquisitionModeError if acquisition else sr.SimreconError
+    with pytest.raises(error, match="(?i)sum|equaliz|zero|divis"):
+        _prepare(raw, acquisition, edge_pixels=-1)
+
+
+def test_sine_cancellation_in_summed_off_exposures_only_rejects_selected_division() -> None:
+    raw = np.full((1, 1, 3, 2, 2, 2), 100, dtype=np.int16)
+    off = np.repeat(raw[..., None, :, :], 2, axis=4)
+    frame = (0, 0, 1, 0)
+    # Each off exposure alone has nonzero sum (+5 and -5 counts).
+    # CE06 §3 applies the window to their corrected sum, giving zero.
+    off[frame] = [[[11, 14], [10, 10]], [[10, 10], [5, 10]]]
+    single = raw[..., None, :, :].copy()
+    single[frame] = [[[11, 14], [5, 10]]]
+    valid = _prepare(raw, True, edge_pixels=-1, off_exposures=single)
+    assert abs(valid.off_frame_sums[frame]) < 1e-14
+    assert valid.off_equalization_gains[frame] == 1
+    with pytest.raises(sr.AcquisitionModeError, match="(?i)sum|equaliz|zero|divis"):
+        _prepare(raw, True, edge_pixels=-1, off_exposures=off)
+
+
+@pytest.mark.parametrize("periods", [5, 7])
+def test_bead_lattice_exact_sign_bin_null_survives_scaling(periods: int) -> None:
+    side = 4 * periods
+    center = side // 2
+    raw = np.zeros((3, 2, side, side), dtype=np.float32)
+    raw[0, 0, 2::4, 2::4] = 3
+    raw[:, 0, center, center] = [33, 31, 29]
+    # Q0 is the unit lattice plus 30 at center. C is the unit lattice,
+    # S a single sqrt(3)/3 impulse. A sum of fifth or seventh roots is
+    # zero unless the frequency is a multiple of periods on BOTH axes.
+    # The sign bin has no such cell, but r=periods has positive C.
+    sign_bin = side // 8
+    expected_sine = sqrt(3) / (3 * (periods**2 + 30))
+    original, scaled = _bead(raw), _bead(5 * raw)
+    for result in (original, scaled):
+        # Twice the N=20 amplitude allowance for the longer transforms.
+        assert_allclose(
+            result.quadratures[1:3, sign_bin, 0], [0, expected_sine], rtol=0, atol=2e-12
+        )
+        assert 0 < result.quadrature_angles_rad[0] < pi / 2
+        assert result.transfer.samples[1, sign_bin, 0].real < 0
+    # At most 30 cells per norm and sine norm >0.2 bound the angle error
+    # by sqrt(2)*30*2e-12/0.2 per result. All normalized |C|+|S| <1.
+    assert_allclose(original.transfer.samples, scaled.transfer.samples, rtol=0, atol=1e-9)
+
+
+def test_fractional_bead_quadratures_keep_sign_when_scale_clears_thirds() -> None:
+    raw = np.zeros((3, 2, 20, 20), dtype=np.float32)
+    raw[:, 0, 10, 5:16:5] = [[7, 8, 7], [0, 7, 0], [0, 5, 0]]
+    # Unscaled Q0 has mass 34/3. C is (2+14*cos(pi*kx/2))/3, with the
+    # same exact r=2 null as the integer control. S is sqrt(3)/3.
+    original, scaled = _bead(raw), _bead(3 * raw)
+    for result in (original, scaled):
+        assert_allclose(result.quadratures[1:3, 2, 0], [0, sqrt(3) / 34], rtol=0, atol=1e-12)
+        assert 0 < result.quadrature_angles_rad[0] < pi / 2
+        assert result.transfer.samples[1, 2, 0].real < 0
+    # The same normalized cosine norm as the integer N=20 control bounds
+    # the angle error, even when the unscaled C contains thirds.
+    assert_allclose(original.transfer.samples, scaled.transfer.samples, rtol=0, atol=1e-10)
+
+
+def _constant_orders(layout: str) -> Any:
+    from c_estimation_fixture import transfer_record
+
+    samples = np.array([[[3], [3]], [[1], [1]]])
+    if layout == "full":
+        samples = samples.reshape(2, 1, 1, 2)
+    return transfer_record(2, layout=layout, samples=samples, dkr=1, dkz=1)
+
+
+@pytest.mark.parametrize("layout", ["radial", "full"])
+def test_constant_stencil_preserves_value_and_still_requires_all_vertices(layout: str) -> None:
+    transfer = _constant_orders(layout)
+    # A constant stencil is a fixed point, independent of the split into
+    # weights 1-u and u. At u=1 the second lateral vertex is out of range
+    # even though its weight vanishes and the table is constant.
+    with pytest.raises(sr.OtfError, match=".+"):
+        sr.sample_otf(transfer, 1, 0, 0, dkz_cyc_um=1, order=0)
+    # At scale 3, four binary64 roundoffs for 1-u, two products and
+    # their sum contribute at most 3 * 4 * 2**-53 to first order.
+    sample = sr.sample_otf(transfer, 0.01, 0, 0, dkz_cyc_um=1, order=0)
+    assert_allclose(sample, 3, rtol=0, atol=2e-15)
+
+
+@pytest.mark.parametrize("layout", ["radial", "full"])
+def test_shifted_constant_transfer_keeps_equal_dc_overlaps_singular(layout: str) -> None:
+    carrier = np.array([[0.01, 0]])
+    transfer = _constant_orders(layout)
+    bands = dc_bands(gain=1)
+    # A real, resolvable perturbation of the side gives SY/SX=gain².
+    # As in the unit-transfer control, the two x labels are -1 and 0,
+    # and the forward estimate is well conditioned even at a small gap.
+    gain = 1 + 2.0**-40
+    bands.quadratures[0, 0, :, 0, 0, 0] = [3, gain, 0]
+    valid = estimate(bands, transfer, carrier, search_carriers=False)
+    expected = gain * (1 + np.exp(-2j * pi * 0.01)) / 2
+    assert_allclose(valid.raw_modulation, expected, rtol=0, atol=4e-14)
+    # The exact pair is 3*1/sqrt(10) and 1*3/sqrt(10) at each voxel,
+    # before applying the energy-preserving rotation. SX=SY=36/10.
+    bands.quadratures[0, 0, :, 0, 0, 0] = [3, 1, 0]
+    rejection(bands, transfer, carrier, "(?i)equal|singular|energy|combined", search_carriers=False)
+
+
+def test_periodic_on_off_noise_vanishes_when_last_harmonic_is_at_cutoff() -> None:
+    raw = np.ones((1, 1, 3, 1, 10, 10), dtype=np.int16)
+    raw[..., ::5] = 2
+    settings = options(
+        dxy_um=0.1,
+        combine_off_orders=np.array([1, 0]),
+        off_exposures=raw[..., None, :, :].copy(),
+    )
+    settings.update(optics(wavelength_nm=520, numerical_aperture=1, immersion_index=1.25))
+    # The two identical five-column blocks cancel odd kx and identical
+    # rows cancel nonzero ky. For C=3 the sole outside coefficient is at
+    # (4,0), with modulus 3 phases * 20 extra counts * alpha=0.6.
+    valid = sr.prepare_acquisition_bands(raw, **settings)
+    (combination,) = events(valid, "off-combination")
+    outside = sum(i * i + j * j > 9 for j in range(-4, 6) for i in range(6))
+    # The harmonic is 1/6 the DC scale, permitting 1e-11 relative error
+    # in its power for the short Fourier sums and mean.
+    assert_allclose(
+        [combination["on_noise"], combination["off_noise"]], 0.6**2 / outside, rtol=1e-11, atol=0
+    )
+    # CE06 §4 includes equality. C=4 puts every nonzero mode inside,
+    # leaving a nonempty outside region with zero noise on both inputs.
+    settings["wavelength_nm"] = 500
+    with pytest.raises(sr.AcquisitionModeError, match="(?i)noise|statistic|zero"):
+        sr.prepare_acquisition_bands(raw, **settings)
