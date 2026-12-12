@@ -7,8 +7,10 @@ remain implementation details. For array axes and Fourier conventions see
 docs/architecture/reconstruction-walkthrough.md#axes-units-and-fourier-conventions.
 """
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import wraps
 from math import asin, atan, ceil, cos, floor, fsum, hypot, isfinite, lcm, pi, sin
 from numbers import Integral, Real
@@ -431,6 +433,18 @@ def _address(value: int, count: int) -> int:
     return value
 
 
+def _constant_stencil(vertices: list[complex], *fractions: float) -> complex | None:
+    """Return a common value on the contributing face of a fully read stencil."""
+    # Match the nested lower/upper reads, outermost axis first. Check each
+    # weight separately: a product of small positive weights can underflow.
+    active = [0]
+    for fraction in fractions:
+        weights = (1 - fraction, fraction)
+        active = [2 * i + j for i in active for j, weight in enumerate(weights) if weight > 0]
+    first = vertices[active[0]]
+    return first if all(vertices[i] == first for i in active) else None
+
+
 def interpolate_radial_stencil(flat: _C128, k: int, u: float, t: float) -> complex:
     """Read one literal bilinear radial/axial stencil from a borrowed order.
 
@@ -463,11 +477,13 @@ def interpolate_radial_stencil(flat: _C128, k: int, u: float, t: float) -> compl
     j1 = 0 if j == k - 1 else _i32(j + 1)
     lower, upper = _i32(i * k), _i32(_i32(i + 1) * k)
     offsets = [_address(_i32(base + z), flat.size) for base in (lower, upper) for z in (j, j1)]
-    v00, v01, v10, v11 = (complex(flat[index]) for index in offsets)
+    vertices = [complex(flat[index]) for index in offsets]
     # Read every vertex first. Rounding the weighted sum of a constant can
     # otherwise create a spurious energy difference in the overlap fit.
-    if v00 == v01 == v10 == v11:
-        return v00
+    constant = _constant_stencil(vertices, a, c)
+    if constant is not None:
+        return constant
+    v00, v01, v10, v11 = vertices
     return (1 - a) * ((1 - c) * v00 + c * v01) + a * ((1 - c) * v10 + c * v11)
 
 
@@ -522,9 +538,8 @@ def interpolate_full_stencil(
             for column in (i, i1):
                 vertices.append(complex(flat[_address(_i32(base + column), flat.size)]))
     # A constant stencil still requires all eight addresses and reflection.
-    if all(cell == vertices[0] for cell in vertices):
-        value = vertices[0]
-    else:
+    value = _constant_stencil(vertices, c, b, a)
+    if value is None:
         weights = ((1 - b) * (1 - a), (1 - b) * a, b * (1 - a), b * a)
         value = (1 - c) * sum(w * cell for w, cell in zip(weights, vertices[:4], strict=True))
         value += c * sum(w * cell for w, cell in zip(weights, vertices[4:], strict=True))
@@ -931,78 +946,131 @@ def _project_lateral_even_inplace(shifted: _F64) -> None:
         plane *= 0.5
 
 
-def _bead_sign_sum(
-    values: _F64,
-    cells: list[tuple[int, int]],
-    axial: int,
-) -> float:
-    """Reevaluate one real radial sample using exact integer Fourier phases.
+def _reduce_bead_cycles(groups: dict[int, int], period: int) -> dict[int, int]:
+    """Reduce a sparse polynomial at a primitive root of unity exactly.
 
-    The axial conjugate projection averages the real parts at +/- axial.
-    Group contributions by cycle residue before evaluating any cosines.
-    Evenness and half-turn antisymmetry leave only the first quadrant,
-    with no rounding residual at a quarter turn. Keep signed coefficients
-    exact so even a weak contribution survives cancellation of larger ones.
+    For each prime power q**a dividing the period, exponents separated by
+    period/q form a zero sum. They run through the q choices of the highest
+    base-q digit modulo q**a, without changing any other prime-power residue.
+    Eliminate one digit throughout. The remaining products of prime-power
+    bases span the field and number phi(period), so a null reduces to zero.
     """
-    nz, ny, nx = values.shape
-    period = lcm(nx, ny, nz if axial else 1)
-    steps = [
-        (kx * (period // nx), ky * (period // ny), kz * (period // nz))
-        for ky, kx in cells
-        for kz in ((1, -1) if axial else (0,))
-    ]
-    # Binary64's smallest unit is 2**-1074. One extra bit also represents
-    # half of any input exactly for the cos(pi/3) identity below.
-    scale = 1 << 1075
+    groups = {t: w for t, w in groups.items() if w}
+    remaining = period
+    prime = 2
+    while remaining > 1 and groups:
+        if prime * prime > remaining:
+            prime = remaining
+        if remaining % prime:
+            prime += 1
+            continue
+        remaining //= prime
+        place = 1
+        while remaining % prime == 0:
+            remaining //= prime
+            place *= prime
+        # Eliminate a least-populated digit to keep sparse inputs sparse.
+        counts = Counter(t // place % prime for t in groups)
+        if len(counts) < prime:
+            continue
+        digit = min(counts, key=counts.__getitem__)
+        step = period // prime
+        for t in [t for t in groups if t // place % prime == digit]:
+            weight = groups.pop(t)
+            for offset in range(step, period, step):
+                other = (t + offset) % period
+                groups[other] = groups.get(other, 0) - weight
+                if not groups[other]:
+                    del groups[other]
+    return groups
+
+
+_BINARY64_SCALE = 1 << 1074
+
+
+def _bead_phase_residues(
+    values: _F64,
+    center: NDArray[np.intp],
+    steps: list[tuple[int, int, int]],
+    period: int,
+) -> dict[int, int]:
+    """Group one exposure's real Fourier terms in units of 2**-1074."""
+    xc, yc, zc = map(int, center)
     groups: dict[int, int] = {}
     for iz, plane in enumerate(values):
-        # X>=8, so every cell at X//8 has nonzero lateral frequency.
-        if plane.min() == plane.max():
-            continue
+        # X>=8 makes every lateral frequency at X//8 nonzero. Subtracting
+        # a constant exactly keeps uniform backgrounds out of the inner sum.
+        reference = float(plane[0, 0])
+        num, den = reference.as_integer_ratio()
+        baseline = num * (_BINARY64_SCALE // den)
         for iy, row in enumerate(plane):
-            for ix in np.flatnonzero(row).tolist():
+            for ix in np.flatnonzero(row != reference).tolist():
                 numerator, denominator = float(row[ix]).as_integer_ratio()
-                amplitude = numerator * (scale // denominator)
+                amplitude = numerator * (_BINARY64_SCALE // denominator) - baseline
                 for sx, sy, sz in steps:
-                    turn = (ix * sx + iy * sy + iz * sz) % period
+                    turn = ((ix - xc) * sx + (iy - yc) * sy + (iz - zc) * sz) % period
                     turn = min(turn, period - turn)
-                    if 4 * turn == period:
-                        continue
-                    if 4 * turn > period:
-                        turn = period // 2 - turn
-                        term = -amplitude
-                    else:
-                        term = amplitude
-                    groups[turn] = groups.get(turn, 0) + term
-    if period % 6 == 0:
-        groups[0] = groups.get(0, 0) + groups.pop(period // 6, 0) // 2
+                    groups[turn] = groups.get(turn, 0) + amplitude
+    return groups
+
+
+def _bead_sign_sum(exposures: list[dict[int, int]], slot: int, period: int, count: int) -> float:
+    """Combine phase and spatial cosines without rounding phase weights first."""
+    p = len(exposures)
+    order = (slot + 1) // 2
+    # sin(a) = cos(a-pi/2). Four exponentials give 4*cos(a)*cos(b).
+    offset = 0 if slot % 2 else period // 4
+    groups: dict[int, int] = {}
+    for phase, exposure in enumerate(exposures):
+        a = order * phase * (period // p) - offset
+        for b, weight in exposure.items():
+            for turn in (a + b, a - b, b - a, -a - b):
+                t = turn % period
+                groups[t] = groups.get(t, 0) + weight
+    reduced = _reduce_bead_cycles(groups, period)
+    # The polynomial is real. Measure its cosine angles from the nearest
+    # quarter turn so that the real part of either imaginary unit is exact.
     return fsum(
-        (weight / scale) * cos(2 * pi * turn / period) for turn, weight in groups.items()
-    ) / len(steps)
+        (weight / _BINARY64_SCALE) * sin(2 * pi * (period // 4 - min(t, period - t)) / period)
+        for t, weight in reduced.items()
+    ) / (4 * p * count)
 
 
 def _refine_bead_sign_inplace(
     radial: _C128,
-    projected: _F64,
+    images: _F64,
+    center: NDArray[np.intp],
+    peaks: _F64,
     radius: NDArray[np.int64],
     fix_radial_from: int,
 ) -> None:
     """Refine cancellation-sensitive sign samples before scaling and masking."""
-    p, nz, ny, nx = projected.shape
+    p, nz, ny, nx = images.shape
     r = nx // 8
     # A requested radial repair will replace z=0 by the first conjugate pair.
     axial = int(nz > 1 and 0 < fix_radial_from <= r)
     rows, columns = np.nonzero(radius == r)
     # Use the roundoff scale of a separable finite sum plus the radial sum
     # to select the evaluation method only. No threshold sets a sign or zero.
-    error = (nx + ny + nz + rows.size) * np.finfo(np.float64).eps
-    for slot in range(1, p):
-        values = projected[slot]
-        norm_bound = values.size * max(float(values.max()), -float(values.min()))
-        if norm_bound and abs(radial[slot, r, axial].real) <= error * norm_bound:
-            cells = [(int(y), int(x)) for y, x in zip(rows, columns, strict=True)]
-            value = _bead_sign_sum(values, cells, axial)
-            radial.real[slot, r, axial] = radial.real[slot, r, -axial] = value
+    error = (p + nx + ny + nz + rows.size) * np.finfo(np.float64).eps
+    slots = [
+        slot
+        for slot in range(1, p)
+        if peaks[slot] and abs(radial[slot, r, axial].real) <= error * nz * ny * nx * peaks[slot]
+    ]
+    if not slots:
+        return
+    period = lcm(4, p, nx, ny, nz if axial else 1)
+    # The real part of the axial conjugate projection averages +/- axial.
+    steps = [
+        (int(kx) * (period // nx), int(ky) * (period // ny), kz * (period // nz))
+        for ky, kx in zip(rows, columns, strict=True)
+        for kz in ((1, -1) if axial else (0,))
+    ]
+    exposures = [_bead_phase_residues(image, center, steps, period) for image in images]
+    for slot in slots:
+        value = _bead_sign_sum(exposures, slot, period, len(steps))
+        radial.real[slot, r, axial] = radial.real[slot, r, -axial] = value
 
 
 def build_bead_radial_quadratures(
@@ -1015,6 +1083,7 @@ def build_bead_radial_quadratures(
     angle: float,
     compensate: bool,
     fix_radial_from: int,
+    sign_images: _F64 | None,
 ) -> _C128:
     """Transform, center, compensate and radially average bead quadratures.
 
@@ -1037,6 +1106,9 @@ def build_bead_radial_quadratures(
     fix_radial_from : int
         First radius of subsequent radial repair, zero if disabled. Selects
         which axial sample determines the sign used in order combination.
+    sign_images : numpy.ndarray or None
+        Background-subtracted phase data for resolving cancellation at an
+        integer-centered, uncompensated sign sample.
 
     Returns
     -------
@@ -1066,8 +1138,11 @@ def build_bead_radial_quadratures(
         # A fractional ramp can mix odd components into the projected real
         # part, including at the self-paired positive axial Nyquist.
         _project_lateral_even_inplace(shifted)
+    peaks = None
+    if sign_images is not None:
+        axes = (1, 2, 3)
+        peaks = np.maximum(shifted.max(axis=axes), -shifted.min(axis=axes))
     transformed = cast(_C128, rfftn(shifted, axes=(1, 2, 3)))
-    projected = shifted if not fractional and not compensate else None
     del shifted
     x = np.arange(nx // 2 + 1, dtype=np.float64)[None, None, :]
     y = signed_fourier_indices(ny)[None, :, None]
@@ -1117,8 +1192,8 @@ def build_bead_radial_quadratures(
     for j in range(1, z // 2 + 1):
         value = (radial[:, :, j] + radial[:, :, z - j].conj()) / 2
         radial[:, :, j], radial[:, :, z - j] = value, value.conj()
-    if projected is not None:
-        _refine_bead_sign_inplace(radial, projected, radius, fix_radial_from)
+    if sign_images is not None and peaks is not None:
+        _refine_bead_sign_inplace(radial, sign_images, whole, peaks, radius, fix_radial_from)
     return radial
 
 
@@ -1305,6 +1380,16 @@ def normalize_and_combine_bead_quadratures(
     return combined, factors, angles
 
 
+def _bead_bound_value(value: Any) -> Any:
+    """Preserve the original precision of a validated bead declaration for comparison."""
+    if issubclass(type(value), np.generic):
+        value = np.generic.item(value)
+        # A longdouble can survive item() and cannot order directly with Fraction.
+        if isinstance(value, np.floating):
+            return Fraction(*value.as_integer_ratio())
+    return value
+
+
 @_operation
 def prepare_bead_otf(
     raw: Any,
@@ -1433,15 +1518,15 @@ def prepare_bead_otf(
         "numerical_aperture": _scalar(numerical_aperture, "numerical_aperture", positive=True),
         "immersion_index": _scalar(immersion_index, "immersion_index", positive=True),
     }
-    if scalars["bead_diameter_um"] < 0:
+    if _bead_bound_value(bead_diameter_um) < 0:
         raise OtfError("bead diameter must be nonnegative")
-    if scalars["numerical_aperture"] > scalars["immersion_index"]:
+    if _bead_bound_value(numerical_aperture) > _bead_bound_value(immersion_index):
         raise OtfError("numerical aperture exceeds immersion index")
     wavelength = _integer(wavelength_nm, "wavelength_nm", 1)
     background = (
         None if background_counts is None else _scalar(background_counts, "background_counts")
     )
-    if background is not None and background < 0:
+    if background_counts is not None and _bead_bound_value(background_counts) < 0:
         raise OtfError("background_counts must be nonnegative")
     flags = {
         "compensate_bead": compensate_bead,
@@ -1510,6 +1595,9 @@ def prepare_bead_otf(
     center = locate_bead_center(images)
     images -= backgrounds.T[:, :, None, None]
     separated, phases = separate_bead_phase_quadratures(images)
+    sign_images = (
+        images if not compensate_bead and np.array_equal(center, np.rint(center)) else None
+    )
     del images
     radial = build_bead_radial_quadratures(
         separated,
@@ -1521,7 +1609,9 @@ def prepare_bead_otf(
         scalars["carrier_angle_rad"],
         compensate_bead,
         start,
+        sign_images,
     )
+    del sign_images
     # Repair r=0 first, then axial zero; source-safe flat aliases stay literal.
     if fix_axial_axis:
         dc = radial[0, 0, 0]
