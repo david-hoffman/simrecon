@@ -593,3 +593,158 @@ def test_periodic_on_off_noise_vanishes_when_last_harmonic_is_at_cutoff() -> Non
     settings["wavelength_nm"] = 500
     with pytest.raises(sr.AcquisitionModeError, match="(?i)noise|statistic|zero"):
         sr.prepare_acquisition_bands(raw, **settings)
+
+
+@pytest.mark.parametrize(
+    "mode,delta",
+    [
+        ("sphere", 0),
+        ("auto", 0),
+        ("scalar", 0),
+        ("camera", 0),
+        ("exposure", 0),
+        ("fractional-x", 0),
+        ("fractional-z", 0),
+        ("sphere", 2.0**-18),
+        ("sphere", -(2.0**-18)),
+        ("auto", 2.0**-18),
+        ("scalar", -(2.0**-18)),
+    ],
+)
+def test_bead_lattice_sign_after_background_centering_and_sphere(mode: str, delta: float) -> None:
+    z = 3 if mode.startswith("fractional") else 2
+    raw = np.zeros((3, z, 20, 20), dtype=np.float32)
+    raw[0, 0, 2::4, 2::4] = 3
+    raw[:, 0, 10, 10] = [33 + delta, 31, 29]
+    settings: dict[str, Any] = dict(background_counts=0, compensate_bead=mode == "sphere")
+    center = np.array([10.0, 10.0, 0.0])
+    if mode == "auto":
+        settings["background_counts"] = None
+    elif mode == "scalar":
+        settings["background_counts"] = 0.1
+    elif mode == "camera":
+        settings.update(background_map=np.full((20, 20), 0.1), slope_map=np.ones((20, 20)))
+    elif mode == "exposure":
+        settings["exposure_background_counts"] = np.full((z, 3), 0.1)
+    elif mode.startswith("fractional"):
+        # A common extra count changes Q0 only. Neighbors 0,1 about
+        # height 31 give offset (1/2)/(62-1) in the selected dimension.
+        axial = mode == "fractional-z"
+        raw[:, 1 if axial else 0, 10, 10 if axial else 11] += 1
+        center[2 if axial else 0] += 1 / 122
+
+    result = sr.prepare_bead_otf(
+        raw, dxy_um=1, dz_um=1, linespacing_um=1, wavelength_nm=500, **settings
+    )
+    assert_allclose(result.center_pixels_xyz, center, rtol=0, atol=1e-13)
+    # Every background is spatially constant per plane, affecting only
+    # lateral DC. The unit cosine lattice has a vanishing fifth-root sum
+    # in at least one axis at EACH r=2 cell. The (5,0) harmonic survives.
+    # Phase ramps preserve these zeros and have positive real part here.
+    # For diameter .12, u <= .12*pi*sqrt(1.5²+.5²+.5²) < .63, so the
+    # sphere factor is >= 1-u²/10 > .96 everywhere.
+    c, s = result.quadratures[1:3, 2, 0].real
+    assert result.quadratures[1, 5, 0].real > 0
+    assert s > 0
+    # The two center impulses delta/3 and sqrt(3)/3 share weights and
+    # normalization. Q0 absolute mass <=136 gives s>0.004 here. Allow
+    # 2e-12 per normalized amplitude as for the unweighted lattice.
+    assert_allclose(c / s, delta / sqrt(3), rtol=0, atol=1e-9)
+    phi = result.quadrature_angles_rad[0]
+    if delta == 0:
+        assert 0 < phi < pi / 2
+        assert result.transfer.samples[1, 2, 0].real < 0
+    elif delta > 0:
+        assert -pi / 2 < phi < 0
+    else:
+        assert pi < phi < 3 * pi / 2
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_sphere_weights_break_unweighted_bead_ring_cancellation(sign: int) -> None:
+    raw = np.zeros((3, 2, 20, 20), dtype=np.float32)
+    # Q0 shoulders are 14, peak 20. C = sign * (2+14*cos(pi*kx/2)).
+    # S is the same positive center impulse in both cases.
+    raw[:, 0, 10, 5:16:5] = np.array(
+        [
+            [14 + 14 * sign, 20 + 4 * sign, 14 + 14 * sign],
+            [14 - 7 * sign, 21 - 2 * sign, 14 - 7 * sign],
+            [14 - 7 * sign, 19 - 2 * sign, 14 - 7 * sign],
+        ]
+    )
+    result = sr.prepare_bead_otf(
+        raw, dxy_um=1, dz_um=1, linespacing_um=1, wavelength_nm=500, background_counts=0
+    )
+    # For sign +1, 2*16 + 2*2 - 3*12 cancels before weighting. Every
+    # negative cell (kx=2) has larger shifted radius than any positive
+    # one. The sphere response averages sinc(u*r) with weights 3*r² on
+    # [0,1], strictly decreasing for 0<u<pi. Division makes C negative.
+    assert sign * result.quadratures[1, 2, 0].real < 0
+    phi = result.quadrature_angles_rad[0]
+    if sign > 0:
+        assert pi < phi < 3 * pi / 2
+    else:
+        assert -pi / 2 < phi < 0
+
+
+@pytest.mark.parametrize("height,width", [(12, 12), (3, 2)])
+@pytest.mark.parametrize("acquisition", [False, True])
+def test_unequal_sine_weights_can_have_exact_zero_sum(
+    height: int, width: int, acquisition: bool
+) -> None:
+    raw = np.full((1, 1, 3, 2, height, width), 100, dtype=np.int16)
+    frame = (0, 0, 1, 0)
+    plane = raw[frame]
+    plane.fill(10)
+    if height == 12:
+        # With a=pi/24, sin(a)+sin(pi/3-a)-sin(pi/3+a)=0.
+        plane[[0, 3, 4], 0] = [11, 11, 9]
+    else:
+        # The three row weights give 1/2 - 1 + 1/2.
+        plane[:, 0] = [11, 9, 11]
+    # One float32 step above or below 10 in another corner leaves a
+    # small resolved signed sum. Both 1D weight sums are cosecants.
+    weight = sin(pi / (2 * height)) * sin(pi / (2 * width))
+    for step in (2.0**-20, -(2.0**-20)):
+        neighbor = raw.astype(np.float32)
+        neighbor[frame][0, -1] += step
+        result = _prepare(neighbor, acquisition, edge_pixels=-1)
+        # Absolute terms sum to <1.6e7 times the residual. Allow 256
+        # unit roundoffs on those terms plus the reference sum and ratio.
+        expected = step * weight / (2 * height * width)
+        assert_allclose(result.frame_sums[frame], expected, rtol=1e-6, atol=0)
+        assert_allclose(
+            result.equalization_gains[frame], 90 / (step * weight**2), rtol=1e-6, atol=0
+        )
+
+    error = sr.AcquisitionModeError if acquisition else sr.SimreconError
+    with pytest.raises(error, match="(?i)sum|equaliz|zero|divis"):
+        _prepare(raw, acquisition, edge_pixels=-1)
+
+
+def test_orthogonal_periodic_on_off_patterns_have_no_diagonal_noise() -> None:
+    raw = np.ones((1, 1, 3, 1, 10, 10), dtype=np.int16)
+    raw[..., ::5] += 1
+    raw[..., ::5, :] += 1
+    settings = options(
+        dxy_um=0.1,
+        combine_off_orders=np.array([1, 0]),
+        off_exposures=raw[..., None, :, :].copy(),
+    )
+    settings.update(optics(wavelength_nm=520, numerical_aperture=1, immersion_index=1.25))
+    # This sum has neither identical rows nor identical columns. Linearity
+    # puts all harmonics on the two axes. For C=3 the outside half-plane
+    # contains (4,0),(0,4),(0,-4), each with the same 0.6 modulus and
+    # short-transform error budget as the single-axis control.
+    valid = sr.prepare_acquisition_bands(raw, **settings)
+    (combination,) = events(valid, "off-combination")
+    outside = sum(i * i + j * j > 9 for j in range(-4, 6) for i in range(6))
+    assert_allclose(
+        [combination["on_noise"], combination["off_noise"]],
+        3 * 0.6**2 / outside,
+        rtol=1e-11,
+        atol=0,
+    )
+    settings["wavelength_nm"] = 500
+    with pytest.raises(sr.AcquisitionModeError, match="(?i)noise|statistic|zero"):
+        sr.prepare_acquisition_bands(raw, **settings)
