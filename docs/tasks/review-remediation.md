@@ -137,3 +137,39 @@ risk review with advisory native percentages and all installed checks intact.
   owner released before the next transform. Neither observation establishes
   peak memory or latency for a full volume. The final handoff records the
   gate and independent reviews against the exact committed tree.
+
+### Post-gate corrections
+
+Candidate `dab7c4a` passed all 13 local phases with 3,872 tests and 49
+warnings. Receipt SHA-256
+`494bf6eadc5ee0aa084948aa73702af9cf664088c7f1cdf81cacc5fb5cbbbfb9`.
+Its first aggregate D review and bounded review found additional cases
+requiring correction. The specialist accepted the file and declaration work
+with a caveat on direct optical bounds. The coordinator confirmed those bounds
+apply to the original caller values under CE04 K24 and CE05 E27. These
+findings supersede readiness of the first candidate.
+
+- Two supplemental A continuations and two fresh B reviews retained the
+  earlier cases and added 11 numerical and four direct input cases. Seven and
+  four respectively reproduced failures. Accepted files at `ed5f46f` and
+  `0958c93` have SHA-256 `d918a2d90f55583cecc351e252a9f9db56b970843797e3048cd072a67bd8a833`
+  and `aef6721699dc13594d7279b90e004f29901fb19f7b6b0ac91264c555a9e7f15a`.
+  The complete revised tests tree is `aceea15f31c27dcbb14e7e51391d82b66fafce13`.
+- Four C continuations cover cancellation in weighted sums, widely spaced
+  overdetermined cubic fits including duplicates, rescaled bead sign samples,
+  weighted complex equal energy and the original real optical limits.
+  No new feature or scientific tolerance is selected.
+- Two bounded continuations corrected corrupt compressed wheel evidence,
+  empty coverage HTML, duplicate JSON keys, optimized source-free pytest,
+  and blank Java property parsing. Focused suites passed 204 and 122 cases.
+  The earlier candidate, rejected reviews and all repair rounds remain in
+  the cumulative record. The independent final verdicts and exact local
+  results belong to the external handoff after the new full run.
+- Local 256 by 256 reduction probes showed approximately 0.8–1.1 ms
+  for positive camera planes and 21–25 ms for signed planes with nonzero
+  offsets after residual compensation. The latter is a cost of protecting
+  the sign of small sums. Higher-precision bead sign reevaluation can also
+  be expensive on dense cancelling samples. Exact three-column drift fits
+  use rational arithmetic on the binary64 inputs. Transfer weighting uses
+  bounded integer power differences. These choices do not imply exact
+  real arithmetic for the rest of the pipeline.
