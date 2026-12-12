@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from numbers import Real
+from numbers import Integral, Real
 from typing import Any
 
 import numpy as np
@@ -72,9 +72,31 @@ def _invalid(name: str, message: str) -> SimreconError:
     return SimreconError("preparation-domain", f"{name}: {message}")
 
 
+def _is_integer_scalar(value: Any) -> bool:
+    """Distinguish integer declarations from durations and flags."""
+    kind = type(value)
+    return issubclass(kind, Integral) and not issubclass(kind, (bool, np.bool_, np.timedelta64))
+
+
+def _is_real_scalar(value: Any) -> bool:
+    """Accept real numbers through binary64, including platform aliases."""
+    kind = type(value)
+    if not issubclass(kind, Real) or issubclass(kind, (bool, np.bool_, np.timedelta64)):
+        return False
+    if issubclass(kind, np.floating):
+        precision = np.finfo(kind)
+        binary64 = np.finfo(np.float64)
+        return (
+            precision.nmant <= binary64.nmant
+            and precision.maxexp <= binary64.maxexp
+            and precision.minexp >= binary64.minexp
+        )
+    return True
+
+
 def _integer(value: Any, name: str, *, positive: bool = True) -> int:
     """Resolve a source signed 32-bit integer scalar."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+    if not _is_integer_scalar(value):
         raise _invalid(name, "must be an integer scalar")
     result = int(value)
     if not -(2**31) <= result <= _INT_MAX or (positive and result <= 0):
@@ -84,7 +106,7 @@ def _integer(value: Any, name: str, *, positive: bool = True) -> int:
 
 def _real(value: Any, name: str, *, positive: bool = False) -> float:
     """Resolve a finite real scalar without accepting booleans or arrays."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+    if not _is_real_scalar(value):
         raise _invalid(name, "must be a finite real scalar")
     try:
         result = float(value)
@@ -95,10 +117,11 @@ def _real(value: Any, name: str, *, positive: bool = False) -> float:
     return result
 
 
-def _array_metadata(value: Any, name: str, shape: tuple[int, ...]) -> None:
+def _array_metadata(value: Any, name: str, shape: tuple[int, ...]) -> NDArray[Any]:
     """Check shape and standard real dtype before any array-sized operation."""
-    if not isinstance(value, np.ndarray):
+    if not issubclass(type(value), np.ndarray):
         raise _invalid(name, "must be a NumPy array")
+    value = np.asarray(value)
     if value.shape != shape:
         raise _invalid(name, f"shape must be {shape}")
     dtype = value.dtype
@@ -107,6 +130,7 @@ def _array_metadata(value: Any, name: str, shape: tuple[int, ...]) -> None:
         or (dtype.kind == "f" and dtype.itemsize in (2, 4, 8))
     ):
         raise _invalid(name, "dtype must be a standard real integer or float16/32/64")
+    return value
 
 
 def _finite(value: NDArray[Any], name: str) -> None:
@@ -117,7 +141,7 @@ def _finite(value: NDArray[Any], name: str) -> None:
 
 def _array(value: Any, name: str, shape: tuple[int, ...]) -> FloatArray:
     """Copy a validated real array to owned binary64 storage."""
-    _array_metadata(value, name, shape)
+    value = _array_metadata(value, name, shape)
     _finite(value, name)
     return np.array(value, dtype=np.float64, copy=True)
 
@@ -236,6 +260,12 @@ def build_phase_separation_matrices(
     return rows, noise
 
 
+def _sine_weights(length: int) -> FloatArray:
+    """Use the same argument for reflected pixels so opposite counts cancel."""
+    indices = np.arange(length)
+    return np.sin(np.pi * (np.minimum(indices, length - 1 - indices) + 0.5) / length)
+
+
 def apodize_frame_edges_inplace(frame: FloatArray, width: int) -> None:
     """Apodize one frame in place with the selected ordered edge operation.
 
@@ -259,8 +289,8 @@ def apodize_frame_edges_inplace(frame: FloatArray, width: int) -> None:
     """
     y, x = frame.shape
     if width == -1:
-        frame *= np.sin(np.pi * (np.arange(y) + 0.5) / y)[:, None]
-        frame *= np.sin(np.pi * (np.arange(x) + 0.5) / x)[None, :]
+        frame *= _sine_weights(y)[:, None]
+        frame *= _sine_weights(x)[None, :]
     elif width > 0:
         delta = (frame[-1, :] - frame[0, :]) / 2
         weights = 1 - np.sin(np.pi * (np.arange(width) + 0.5) / (2 * width))
@@ -273,6 +303,60 @@ def apodize_frame_edges_inplace(frame: FloatArray, width: int) -> None:
             adjustment = delta * weight
             frame[:, k] += adjustment
             frame[:, x - 1 - k] -= adjustment
+
+
+def _camera_scales(alpha: float) -> tuple[float, float]:
+    """Keep a power-of-two scale on the pixels until the sum is known."""
+    # Apply the binary exponent early so even large finite camera maps can
+    # be scaled before multiplication. Multiplying each pixel by the remaining
+    # significand separately would spoil cancellation in a zero frame sum.
+    fraction, exponent = math.frexp(alpha)
+    return math.ldexp(0.5, exponent), 2 * fraction
+
+
+def _finish_camera_frame(
+    frame: FloatArray, width: int, scale: float, *, total: float | None = None
+) -> float:
+    """Complete scaling and edges in place and return the resulting sum."""
+    if width == -1:
+        frame *= scale
+        apodize_frame_edges_inplace(frame, width)
+        return math.fsum(frame.flat)
+    # Every additive edge update is paired with its exact opposite, even
+    # across overlapping strips. Sum before the two writes round separately.
+    if total is None:
+        total = math.fsum(frame.flat)
+    frame *= scale
+    apodize_frame_edges_inplace(frame, width)
+    return total * scale
+
+
+def _lateral_transform(frames: FloatArray, dc: FloatArray | float | None = None) -> ComplexArray:
+    """Transform each plane, preserving known sums and exact constant-plane zeros."""
+    spectrum = np.fft.rfft2(frames, axes=(-2, -1))
+    _finite(spectrum, "lateral transform")
+    constant = frames.min(axis=(-2, -1)) == frames.max(axis=(-2, -1))
+    spectrum[constant, 1:, :] = 0
+    spectrum[constant, 0, 1:] = 0
+    if dc is not None:
+        spectrum[..., 0, 0] = dc
+    return spectrum
+
+
+def _separate_into(
+    result: ComplexArray, spectrum: ComplexArray, rows: FloatArray, *, uniform: bool
+) -> None:
+    """Consume the phase spectra, leaving the stored raw x endpoint unseparated."""
+    result[..., -1] = spectrum[: len(rows), ..., -1]
+    raw, separated = spectrum[..., :-1], result[..., :-1]
+    if uniform and len(rows) > 1:
+        separated[0] = raw.sum(axis=0)
+        # Each side row sums the nontrivial roots of unity to zero. Subtract
+        # the common first exposure before multiplying by rounded trig values.
+        raw[1:] -= raw[0]
+        np.einsum("qp,p...->q...", rows[1:, 1:], raw[1:], out=separated[1:])
+    else:
+        np.einsum("qp,p...->q...", rows, raw, out=separated)
 
 
 def prepare_bands(
@@ -347,7 +431,10 @@ def prepare_bands(
     docs/architecture/reconstruction-walkthrough.md#axes-units-and-fourier-conventions
     No estimation, resampling or reconstruction is performed.
     """
-    if not isinstance(images, np.ndarray) or images.ndim != 6:
+    if not issubclass(type(images), np.ndarray):
+        raise _invalid("images", "must be a NumPy array")
+    images = np.asarray(images)
+    if images.ndim != 6:
         raise _invalid("images", "must be a six-dimensional NumPy array")
     shape = images.shape
     t_count, directions, phases, z_count, y, x = shape
@@ -372,13 +459,13 @@ def prepare_bands(
         ("equalize_z", equalize_z),
         ("equalize_time", equalize_time),
     ):
-        if not isinstance(flag, (bool, np.bool_)):
+        if not issubclass(type(flag), (bool, np.bool_)):
             raise _invalid(name, "must be a boolean")
     _array_metadata(images, "images", shape)
     _raw_samples(images)
     camera_background = (
         _array(background, "background", (y, x))
-        if isinstance(background, np.ndarray)
+        if issubclass(type(background), np.ndarray)
         else np.full((y, x), _real(background, "background"), dtype=np.float64)
     )
     slope = (
@@ -400,6 +487,7 @@ def prepare_bands(
     alpha = 1 / (x * y * z_count * lateral**2 * axial * directions)
     if not math.isfinite(alpha) or alpha <= 0:
         raise _invalid("input scale", "zero or nonfinite numerical alpha")
+    pixel_scale, sum_scale = _camera_scales(alpha)
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             rows, noise = build_phase_separation_matrices(angles, orders, supplied)
@@ -418,11 +506,12 @@ def prepare_bands(
                                 camera_background[-1, -1] = camera_background[-1, -2]
                                 slope[-1, -1] = 1
                                 events.append((t, d, z, p))
-                            frame = alpha * slope * (raw - camera_background - extra[t, d, p, z])
+                            frame = (
+                                pixel_scale * slope * (raw - camera_background - extra[t, d, p, z])
+                            )
                             _finite(frame, "camera correction")
-                            apodize_frame_edges_inplace(frame, width)
+                            sums[t, d, p, z] = _finish_camera_frame(frame, width, sum_scale)
                             _finite(frame, "edge operation")
-                            sums[t, d, p, z] = frame.sum()
                             frames[t, d, p, z] = frame
             _finite(sums, "frame sums")
             gains = np.ones(shape[:4], dtype=np.float64)
@@ -441,12 +530,12 @@ def prepare_bands(
             )
             for t in range(t_count):
                 for d in range(directions):
-                    lateral_fft = np.fft.rfft2(frames[t, d], axes=(-2, -1))
-                    _finite(lateral_fft, "lateral transform")
+                    dc = sums[t, d]
+                    if equalize:
+                        dc = sums[0 if equalize_time else t, 0, 0, : 1 if equalize_z else z_count]
+                    lateral_fft = _lateral_transform(frames[t, d], dc)
                     separated = np.empty((slots, z_count, y, x // 2 + 1), dtype=np.complex128)
-                    separated[..., :-1] = np.einsum("qp,pzyx->qzyx", rows[d], lateral_fft[..., :-1])
-                    # The stored x Nyquist pair retains raw phase-slot identity.
-                    separated[..., -1] = lateral_fft[:slots, ..., -1]
+                    _separate_into(separated, lateral_fft, rows[d], uniform=not supplied)
                     _finite(separated, "phase separation transform")
                     axial_fft = np.fft.fft(separated, axis=1)
                     _finite(axial_fft, "axial transform")

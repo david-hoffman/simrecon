@@ -12,7 +12,7 @@ import math
 import numpy as np
 
 from .layout import AcquisitionModeError, Array, ModeEvent, event, finite, signed
-from .preparation import apodize_frame_edges_inplace
+from .preparation import _lateral_transform, apodize_frame_edges_inplace
 
 
 def signed_frequency_indices(length: int) -> Array:
@@ -132,7 +132,9 @@ def estimate_correlation_displacement(
     weighted = np.zeros_like(values)
     weighted[nonzero] = magnitudes[nonzero] ** exponent * np.exp(1j * np.angle(values[nonzero]))
     if hpf > 0:
-        weighted *= (1 - np.exp(-((radial[selected] / (hpf * radius)) ** 2))) ** 2
+        # exp(-u) can round to one even when the squared high-pass response
+        # is representable. expm1 preserves that response down to small u.
+        weighted *= np.expm1(-((radial[selected] / (hpf * radius)) ** 2)) ** 2
     cross[:, selected] = weighted
     finite(cross, "drift cross spectrum")
     real = np.fft.irfftn(cross, s=(nz, ny, x), axes=(0, 1, 2), norm="forward")
@@ -277,7 +279,7 @@ def estimate_between_direction_drift(
                     centers[d, h] += (raw - background) / (phases * volume)
             apodize_frame_edges_inplace(centers[d, h], 10)
     finite(centers, "between prepass centers")
-    fourier = np.fft.rfftn(centers, axes=(1, 2, 3))
+    fourier = np.fft.fft(_lateral_transform(centers), axis=1)
     finite(fourier, "between prepass transform")
     event(
         trace,
@@ -310,6 +312,35 @@ def estimate_between_direction_drift(
     return result
 
 
+def _interpolation_coefficients(relative: Array, rhs: Array) -> Array:
+    """Expand the three nonconstant Lagrange terms of a four-point cubic."""
+    coefficients = np.zeros((3, 2))
+    for i, a in enumerate(relative):
+        b, c = np.delete(relative, i)
+        # The cardinal polynomial of sample a is t(t-b)(t-c)/[a(a-b)(a-c)].
+        denominator = a * (a - b) * (a - c)
+        if denominator == 0:
+            raise AcquisitionModeError("cubic interpolation denominator underflowed")
+        powers = np.array([b * c, -(b + c), 1.0])
+        coefficients += powers[:, None] * rhs[i] / denominator
+    return coefficients
+
+
+def _interpolate_cubic(relative: Array, displacement: Array, evaluation: Array) -> Array:
+    """Evaluate the four-point cubic without cancellation in the power basis."""
+    # Each factor product is exactly zero or one at the sample knots, even
+    # when the last timestamp is much larger than the others.
+    nodes = np.concatenate(([0.0], relative))
+    evaluated = np.zeros((len(evaluation), 2))
+    for i, node in enumerate(nodes):
+        a, b, c = np.delete(nodes, i)
+        factors = (evaluation - a) / (node - a)
+        factors *= (evaluation - b) / (node - b)
+        factors *= (evaluation - c) / (node - c)
+        evaluated += factors[:, None] * displacement[i]
+    return evaluated
+
+
 def fit_cubic_drift_inplace(
     samples: Array,
     evaluation: Array,
@@ -340,7 +371,8 @@ def fit_cubic_drift_inplace(
     Notes
     -----
     Subtract samples[0] from sample entries 1 onward; fit powers 1,2,3 to
-    displacement-displacement[0] by QR, without a fitted constant. Then subtract
+    displacement-displacement[0] by interpolation at four samples or unweighted
+    QR for larger designs, without a fitted constant. Then subtract
     the current samples[0] from each evaluation entry in sequence. If vectors
     alias, evaluation[0] sets that shared origin to zero, so later entries are
     not shifted twice. A distinct 3D header-prefix view stays mutated for later
@@ -361,14 +393,20 @@ def fit_cubic_drift_inplace(
     rhs = displacement[1:] - displacement[0]
     finite(matrix, "cubic power design")
     finite(rhs, "cubic displacement differences")
-    q, r = np.linalg.qr(matrix, mode="reduced")
-    coefficients = np.linalg.solve(r, q.T @ rhs)
+    if n == 4:
+        coefficients = _interpolation_coefficients(relative, rhs)
+    else:
+        q, r = np.linalg.qr(matrix, mode="reduced")
+        coefficients = np.linalg.solve(r, q.T @ rhs)
     finite(coefficients, "cubic coefficients")
     for i in range(len(evaluation)):
         evaluation[i] -= samples[0]
-    evaluation_design = np.column_stack((evaluation, evaluation**2, evaluation**3))
-    finite(evaluation_design, "cubic evaluation powers")
-    evaluated = displacement[0] + evaluation_design @ coefficients
+    if n == 4:
+        evaluated = _interpolate_cubic(relative, displacement, evaluation)
+    else:
+        evaluation_design = np.column_stack((evaluation, evaluation**2, evaluation**3))
+        finite(evaluation_design, "cubic evaluation powers")
+        evaluated = displacement[0] + evaluation_design @ coefficients
     finite(evaluated, "cubic evaluated displacement")
     event(
         trace,

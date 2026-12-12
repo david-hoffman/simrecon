@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
-from numbers import Integral, Real
 from typing import Any
 
 import numpy as np
 
-from ..acquisition.layout import AcquisitionModeError, extent, output_extents
-from ..acquisition.preparation import _raw_samples
+from ..acquisition.layout import AcquisitionModeError, extent, output_extents, scalar, zoom
+from ..acquisition.preparation import _is_integer_scalar, _raw_samples
 from ..models import SimreconError
 from .result import WorkflowError, raise_workflow_error
 
@@ -99,7 +97,7 @@ def _signed(value: int, name: str) -> int:
 
 def _integer(value: Any, name: str, minimum: int = 1, *, code: str = "config") -> int:
     """Require a nonboolean integer meeting its minimum and signed32 bound."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+    if not _is_integer_scalar(value):
         raise_workflow_error(code, f"{name} must be an integer")
     result = int(value)
     if result < minimum:
@@ -109,19 +107,10 @@ def _integer(value: Any, name: str, minimum: int = 1, *, code: str = "config") -
 
 def _scalar(value: Any, name: str, *, positive: bool = False, code: str = "config") -> float:
     """Require a standard finite real scalar within source float magnitude."""
-    if (
-        isinstance(value, (bool, np.bool_))
-        or not isinstance(value, Real)
-        or (isinstance(value, np.generic) and value.dtype.kind == "f" and value.dtype.itemsize > 8)
-    ):
-        raise_workflow_error(code, f"{name} must be a standard finite real scalar")
-    native: Any = value.item() if isinstance(value, np.generic) else value
-    if abs(native) > _F32_MAX:
-        raise_workflow_error(code, f"{name} exceeds source float magnitude")
-    result = float(native)
-    if not math.isfinite(result) or (positive and result <= 0):
-        raise_workflow_error(code, f"{name} must be finite" + (" and positive" if positive else ""))
-    return result
+    try:
+        return scalar(value, name, positive=positive)
+    except AcquisitionModeError as error:
+        raise WorkflowError("workflow_" + code, str(error), stage="declaration") from error
 
 
 def _enum(value: Any, name: str, choices: tuple[str, ...]) -> str:
@@ -210,8 +199,11 @@ def resolve_workflow_settings(
     a["phase_policy"] = _enum(
         a["phase_policy"], "phase_policy", ("uniform", "supplied", "steps", "drift")
     )
-    for key in ("dxy_um", "dz_um", "lateral_zoom", "drift_filter_fraction"):
-        a[key] = _scalar(a[key], key, positive=key in ("dxy_um", "lateral_zoom"))
+    a["dxy_um"] = _scalar(a["dxy_um"], "dxy_um", positive=True)
+    a["dz_um"] = _scalar(a["dz_um"], "dz_um")
+    # Preserve the original for the exact source-float check with the geometry.
+    _scalar(a["lateral_zoom"], "lateral_zoom", positive=True)
+    a["drift_filter_fraction"] = _scalar(a["drift_filter_fraction"], "drift_filter_fraction")
     if a["dz_um"] < 0 or (a["acquisition_mode"] == "3d" and a["dz_um"] == 0):
         raise_workflow_error("config", "dz_um requires positive 3d or nonnegative 2d pitch")
     a["norders"] = _integer(a["norders"], "norders", 2)
@@ -289,18 +281,12 @@ def validate_workflow_geometry(
         d * orders,
     ):
         _signed(n, "source dimension/product")
-    lateral = a["lateral_zoom"]
-    if lateral < 1 or float(np.float32(lateral)) != lateral:
-        raise_workflow_error("representation", "lateral zoom requires exact source-float L>=1")
-    for n in (x, y):
-        target = lateral * n
-        if not math.isfinite(target) or not target.is_integer():
-            raise_workflow_error("representation", "lateral zoom requires integral extents")
-        _signed(int(target), "output extent")
     try:
+        lateral = zoom(a["lateral_zoom"], y, x)
         output_extents(effective, lateral, a["axial_zoom"])
     except AcquisitionModeError as error:
         raise WorkflowError("workflow_representation", str(error), stage="declaration") from error
+    a["lateral_zoom"] = lateral
     te, _, _, ze, _, _ = effective
     oz, oy, ox = ze * a["axial_zoom"], int(y * lateral), int(x * lateral)
     for sh, size in (
