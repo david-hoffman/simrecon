@@ -10,7 +10,7 @@ docs/architecture/reconstruction-walkthrough.md#axes-units-and-fourier-conventio
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
-from math import asin, atan, ceil, cos, floor, hypot, isfinite, pi, sin
+from math import asin, atan, ceil, cos, floor, fsum, hypot, isfinite, lcm, pi, sin
 from numbers import Integral, Real
 from typing import Any, cast
 
@@ -923,6 +923,80 @@ def _project_lateral_even_inplace(shifted: _F64) -> None:
         plane *= 0.5
 
 
+def _bead_sign_sum(
+    values: _F64,
+    cells: list[tuple[int, int]],
+    axial: int,
+) -> float:
+    """Reevaluate one real radial sample using exact integer Fourier phases.
+
+    The axial conjugate projection averages the real parts at +/- axial.
+    Group contributions by cycle residue before evaluating any cosines.
+    Evenness and half-turn antisymmetry leave only the first quadrant,
+    with no rounding residual at a quarter turn. Keep signed coefficients
+    exact so even a weak contribution survives cancellation of larger ones.
+    """
+    nz, ny, nx = values.shape
+    period = lcm(nx, ny, nz if axial else 1)
+    steps = [
+        (kx * (period // nx), ky * (period // ny), kz * (period // nz))
+        for ky, kx in cells
+        for kz in ((1, -1) if axial else (0,))
+    ]
+    # Binary64's smallest unit is 2**-1074. One extra bit also represents
+    # half of any input exactly for the cos(pi/3) identity below.
+    scale = 1 << 1075
+    groups: dict[int, int] = {}
+    for iz, plane in enumerate(values):
+        # X>=8, so every cell at X//8 has nonzero lateral frequency.
+        if plane.min() == plane.max():
+            continue
+        for iy, row in enumerate(plane):
+            for ix in np.flatnonzero(row).tolist():
+                numerator, denominator = float(row[ix]).as_integer_ratio()
+                amplitude = numerator * (scale // denominator)
+                for sx, sy, sz in steps:
+                    turn = (ix * sx + iy * sy + iz * sz) % period
+                    turn = min(turn, period - turn)
+                    if 4 * turn == period:
+                        continue
+                    if 4 * turn > period:
+                        turn = period // 2 - turn
+                        term = -amplitude
+                    else:
+                        term = amplitude
+                    groups[turn] = groups.get(turn, 0) + term
+    if period % 6 == 0:
+        groups[0] = groups.get(0, 0) + groups.pop(period // 6, 0) // 2
+    return fsum(
+        (weight / scale) * cos(2 * pi * turn / period) for turn, weight in groups.items()
+    ) / len(steps)
+
+
+def _refine_bead_sign_inplace(
+    radial: _C128,
+    projected: _F64,
+    radius: NDArray[np.int64],
+    fix_radial_from: int,
+) -> None:
+    """Refine cancellation-sensitive sign samples before scaling and masking."""
+    p, nz, ny, nx = projected.shape
+    r = nx // 8
+    # A requested radial repair will replace z=0 by the first conjugate pair.
+    axial = int(nz > 1 and 0 < fix_radial_from <= r)
+    rows, columns = np.nonzero(radius == r)
+    # Use the roundoff scale of a separable finite sum plus the radial sum
+    # to select the evaluation method only. No threshold sets a sign or zero.
+    error = (nx + ny + nz + rows.size) * np.finfo(np.float64).eps
+    for slot in range(1, p):
+        values = projected[slot]
+        norm_bound = values.size * max(float(values.max()), -float(values.min()))
+        if norm_bound and abs(radial[slot, r, axial].real) <= error * norm_bound:
+            cells = [(int(y), int(x)) for y, x in zip(rows, columns, strict=True)]
+            value = _bead_sign_sum(values, cells, axial)
+            radial.real[slot, r, axial] = radial.real[slot, r, -axial] = value
+
+
 def build_bead_radial_quadratures(
     spatial: _F64,
     center: _F64,
@@ -932,6 +1006,7 @@ def build_bead_radial_quadratures(
     spacing: float,
     angle: float,
     compensate: bool,
+    fix_radial_from: int,
 ) -> _C128:
     """Transform, center, compensate and radially average bead quadratures.
 
@@ -951,6 +1026,9 @@ def build_bead_radial_quadratures(
     compensate : bool
         Divide by the order-shifted continuum sphere response; requires
         multiple phases and positive diameter, with finite nonzero divisors.
+    fix_radial_from : int
+        First radius of subsequent radial repair, zero if disabled. Selects
+        which axial sample determines the sign used in order combination.
 
     Returns
     -------
@@ -981,6 +1059,7 @@ def build_bead_radial_quadratures(
         # part, including at the self-paired positive axial Nyquist.
         _project_lateral_even_inplace(shifted)
     transformed = cast(_C128, rfftn(shifted, axes=(1, 2, 3)))
+    projected = shifted if not fractional and not compensate else None
     del shifted
     x = np.arange(nx // 2 + 1, dtype=np.float64)[None, None, :]
     y = signed_fourier_indices(ny)[None, :, None]
@@ -1030,6 +1109,8 @@ def build_bead_radial_quadratures(
     for j in range(1, z // 2 + 1):
         value = (radial[:, :, j] + radial[:, :, z - j].conj()) / 2
         radial[:, :, j], radial[:, :, z - j] = value, value.conj()
+    if projected is not None:
+        _refine_bead_sign_inplace(radial, projected, radius, fix_radial_from)
     return radial
 
 
@@ -1431,6 +1512,7 @@ def prepare_bead_otf(
         scalars["linespacing_um"],
         scalars["carrier_angle_rad"],
         compensate_bead,
+        start,
     )
     # Repair r=0 first, then axial zero; source-safe flat aliases stay literal.
     if fix_axial_axis:
