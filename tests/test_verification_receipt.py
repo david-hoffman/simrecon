@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -277,8 +278,16 @@ def test_full_verification_rejects_inherited_test_selection(repository, monkeypa
     assert "tests" not in [phase["name"] for phase in receipt["phases"]]
 
 
-@pytest.mark.parametrize("field", ["coverage", "artifact"])
-def test_malformed_evidence_supersedes_passing_receipt(repository, field):
+@pytest.mark.parametrize(
+    "field,defect",
+    [
+        ("coverage", "files-array"),
+        ("coverage", "duplicate-files"),
+        ("artifact", "blank-record"),
+        ("artifact", "corrupt-deflate"),
+    ],
+)
+def test_malformed_evidence_supersedes_passing_receipt(repository, field, defect):
     _, bin_dir = repository
     result, previous = invoke(repository)
     assert previous is not None
@@ -287,22 +296,57 @@ def test_malformed_evidence_supersedes_passing_receipt(repository, field):
     if field == "coverage":
         path = inputs / "artifacts/coverage/coverage.json"
         report = json.loads(path.read_text())
-        report["files"] = []
-        path.write_text(json.dumps(report))
+        if defect == "duplicate-files":
+            path.write_text('{"files":[],' + json.dumps(report)[1:])
+        else:
+            report["files"] = []
+            path.write_text(json.dumps(report))
     else:
         wheel = next((inputs / "dist").glob("*.whl"))
         with zipfile.ZipFile(wheel) as archive:
             members = {name: archive.read(name) for name in archive.namelist()}
-        members["simrecon-1.2.0.dist-info/RECORD"] += b"\n"
-        with zipfile.ZipFile(wheel, "w") as archive:
+        record = "simrecon-1.2.0.dist-info/RECORD"
+        if defect == "blank-record":
+            members[record] += b"\n"
+        with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name, data in members.items():
                 archive.writestr(name, data)
+        if defect == "corrupt-deflate":
+            # Reserved DEFLATE block type just after the local header and ASCII filename.
+            with zipfile.ZipFile(wheel) as archive:
+                offset = archive.getinfo(record).header_offset + 30 + len(record)
+            data = bytearray(wheel.read_bytes())
+            data[offset] = 0x07
+            wheel.write_bytes(data)
+            with zipfile.ZipFile(wheel) as archive, pytest.raises(zlib.error):
+                archive.read(record)
     result, receipt = invoke(repository)
     assert receipt is not None
     failed(result, receipt)
     assert result.returncode == 1 and "Traceback" not in result.stderr
     assert receipt[field] is None
     assert receipt["artifact" if field == "coverage" else "coverage"] is not None
+
+
+def test_empty_html_supersedes_passing_receipt_and_retains_counts(repository):
+    root, bin_dir = repository
+    result, previous = invoke(repository)
+    assert previous is not None and previous["result"] == "passed" and result.returncode == 0
+    command = bin_dir / "make"
+    command.rename(bin_dir / "make.original")
+    command.write_text(
+        '#!/bin/sh\n"$0.original" "$@" || exit $?\n'
+        'for arg do if [ "$arg" = coverage-html ]; then '
+        ": > artifacts/coverage/html/index.html; fi; done\n"
+    )
+    command.chmod(0o755)
+    result, receipt = invoke(repository)
+    assert (root / "artifacts/coverage/html/index.html").read_bytes() == b""
+    assert receipt is not None
+    failed(result, receipt)
+    assert result.returncode == 1
+    assert receipt["coverage"] == previous["coverage"]
+    assert receipt["artifact"] is not None
 
 
 @pytest.mark.parametrize("stale_phase", ["coverage-json", "coverage-html", "wheel"])

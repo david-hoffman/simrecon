@@ -9,15 +9,18 @@ import glob
 import hashlib
 import io
 import json
+import lzma
 import os
 import platform
 import re
 import shutil
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import zipfile
+import zlib
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from email.parser import Parser
@@ -140,7 +143,10 @@ def protect_evidence(paths: list[Path], protected: list[Path]) -> None:
 
 def coverage_report() -> dict[str, Any]:
     """Check the native file map before using names or collecting counts."""
-    report = json.loads(COVERAGE_JSON.read_text())
+    try:
+        report = json.loads(COVERAGE_JSON.read_text(), object_pairs_hook=unique_object)
+    except RecursionError as error:
+        raise ValueError("Excessive coverage JSON nesting") from error
     if not isinstance(report, dict) or not isinstance(report.get("files"), dict):
         raise ValueError("Invalid native coverage file map")
     return report
@@ -291,7 +297,7 @@ def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("Duplicate measurement JSON key")
+            raise ValueError("Duplicate JSON key")
         result[key] = value
     return result
 
@@ -368,6 +374,12 @@ def metrics(problems: list[str], current_html: bool) -> dict[str, Any]:
     reports = {"json": COVERAGE_JSON.as_posix(), "html": COVERAGE_HTML.as_posix()}
     if not current_html:
         problems.append("Missing or stale coverage HTML")
+    else:
+        try:
+            if not COVERAGE_HTML.read_text(encoding="utf-8").strip():
+                problems.append("Empty coverage HTML")
+        except (OSError, UnicodeError):
+            problems.append("Unreadable coverage HTML")
     report = coverage_report()
     if report["meta"]["branch_coverage"] is not True:
         raise ValueError("Native branch measurement unavailable")
@@ -750,9 +762,17 @@ def main() -> int:
                 TypeError,
                 csv.Error,
                 zipfile.BadZipFile,
+                # ZIP decoding may raise the member codec's own error.
+                zlib.error,
+                lzma.LZMAError,
+                struct.error,
+                EOFError,
+                RuntimeError,
             ) as error:
                 receipt["problems"].append(
-                    str(error) if not isinstance(error, OSError) else "Evidence file unavailable"
+                    (str(error) or type(error).__name__)
+                    if not isinstance(error, OSError)
+                    else "Evidence file unavailable"
                 )
     collect_final_identity(receipt, inputs)
     if receipt["measurements"] is not None:
