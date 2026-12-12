@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -418,13 +419,18 @@ def test_real_child_failure_and_timeout_fields(tmp_path: Path, kind: str) -> Non
 
 @pytest.mark.parametrize("path_selection", [False, True])
 def test_authentic_cached_reader_with_real_selected_java(
-    tmp_path: Path, path_selection: bool
+    tmp_path: Path, path_selection: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     layout = tmp_path / "owned-reader-café"
     layout.mkdir()
     cache, jars = reader_layout(layout)
     before = {key: digest(value) for key, value in jars.items()}
     (cache / "inputs.json").write_text('{"stale_identity": true}')
+    selected = shutil.which(os.environ.get("SIMRECON_JAVA", "java"))
+    assert selected is not None
+    if path_selection:
+        monkeypatch.delenv("SIMRECON_JAVA", raising=False)
+        monkeypatch.setenv("PATH", str(Path(selected).parent), prepend=os.pathsep)
     env = java_environment(path_selection=path_selection)
     result = python([str(layout / "scripts/prepare_imagej_reader.py")], cwd=layout, env=env)
     assert result.returncode == 0, "real selected JDK/cache preparation failed"
@@ -432,7 +438,6 @@ def test_authentic_cached_reader_with_real_selected_java(
     data = json.loads(manifest.read_text())
     assert "stale_identity" not in data
     assert {key: digest(value) for key, value in jars.items()} == before
-    selected = os.environ["SIMRECON_JAVA"]
     _assert_cached_reader_values(data, selected, jars)
     # Observer-only stdlib round trips: legitimate JSON escaping must not alter
     # value-presence proof. This changes no producer output or nested schema.
@@ -460,11 +465,9 @@ def test_reader_failure_removes_stale_identity_without_replacing_cache(
     stale = cache / "inputs.json"
     stale.write_text('{"owned_stale": true}')
     if failure == "missing_java":
-        env["SIMRECON_JAVA"] = str(tmp_path / "absent_java")
         # A real valid Java on PATH must not rescue missing explicit selection.
-        env["PATH"] = (
-            str(Path(os.environ["SIMRECON_JAVA"]).parent) + os.pathsep + env.get("PATH", "")
-        )
+        env["PATH"] = str(Path(env["SIMRECON_JAVA"]).parent) + os.pathsep + env.get("PATH", "")
+        env["SIMRECON_JAVA"] = str(tmp_path / "absent_java")
     elif failure == "identity_command_failed":
         env["JDK_JAVA_OPTIONS"] = "--owned-invalid-option"
         # JVM startup output is captured separately and never rendered to A.

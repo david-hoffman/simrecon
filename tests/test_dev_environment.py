@@ -52,6 +52,8 @@ if tool == 'uv':
     print('uv 0.1.0' if failure == 'uv-version' else 'uv 0.12.19')
 elif tool == 'java':
     assert args == ['-XshowSettings:properties', '-version']
+    # JDK -XshowSettings and -version write to standard error.
+    sys.stdout = sys.stderr
     print('java.version = ' + ('17.0.1' if failure == 'java-version' else '21.0.7'))
     print('java.vendor = permitted alternative vendor')
     print('java.runtime.version = 21.0.7+6-test')
@@ -76,6 +78,7 @@ elif tool == 'git':
 elif tool == 'python':
     assert args[:3] == ['-I', '-B', '-c']
     assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'
+    print('Core: synthetic OpenBLAS diagnostic', file=sys.stderr)
     result = dict(executable=str(root / '.venv/bin/python'), version='3.13.12',
                   prefix=str(root / '.venv'), imports={})
     for name in ('simrecon', 'numpy', 'h5py'):

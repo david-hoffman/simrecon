@@ -42,6 +42,8 @@ PHASES = (
     "audit",
 )
 MEASUREMENTS_PATH = Path("artifacts/verification/measurements.json")
+COVERAGE_JSON = Path("artifacts/coverage/coverage.json")
+COVERAGE_HTML = Path("artifacts/coverage/html/index.html")
 
 
 def now() -> str:
@@ -136,10 +138,18 @@ def protect_evidence(paths: list[Path], protected: list[Path]) -> None:
             protected.extend((path.absolute(), path.resolve()))
 
 
+def coverage_report() -> dict[str, Any]:
+    """Check the native file map before using names or collecting counts."""
+    report = json.loads(COVERAGE_JSON.read_text())
+    if not isinstance(report, dict) or not isinstance(report.get("files"), dict):
+        raise ValueError("Invalid native coverage file map")
+    return report
+
+
 def protect_test_databases(paths: list[Path], protected: list[Path]) -> None:
     """Associate test-emitted native databases with the current complete report."""
     try:
-        report = json.loads(Path("artifacts/coverage/coverage.json").read_text())
+        report = coverage_report()
         reported = {Path(name).resolve() for name in report["files"]}
     except (OSError, ValueError, KeyError, TypeError):
         # The ordinary report collector diagnoses invalid/unavailable reports.
@@ -186,6 +196,26 @@ def coverage_data_path() -> Path:
 def coverage_data_files(native: Path) -> list[Path]:
     """Observe the selected database and parallel shards without directory traversal."""
     return [native, *native.parent.glob(glob.escape(native.name) + ".*")]
+
+
+def receipt_outputs(phase: str) -> dict[Path, tuple[int, int, int, int]]:
+    """Observe the expected report or product wheels at a producer boundary."""
+    if phase == "wheel":
+        paths = list(Path("dist").glob("*.whl"))
+    elif phase == "coverage-json":
+        paths = [COVERAGE_JSON]
+    elif phase == "coverage-html":
+        paths = [COVERAGE_HTML]
+    else:
+        return {}
+    outputs = {}
+    for path in paths:
+        with suppress(FileNotFoundError):
+            info = path.stat()
+            if stat.S_ISREG(info.st_mode):
+                # Adding a hard link changes ctime without producing new evidence.
+                outputs[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return outputs
 
 
 def evidence_files(root: Path, native: Path | None) -> dict[Path, tuple[int, int, int, int, int]]:
@@ -333,15 +363,12 @@ def native_destinations(values: Any, branches: bool) -> set[int | tuple[int, int
     return destinations
 
 
-def metrics(problems: list[str]) -> dict[str, Any]:
+def metrics(problems: list[str], current_html: bool) -> dict[str, Any]:
     """Validate and aggregate native owned-file coverage evidence."""
-    reports = {
-        "json": "artifacts/coverage/coverage.json",
-        "html": "artifacts/coverage/html/index.html",
-    }
-    if not Path(reports["html"]).is_file():
-        problems.append("Missing coverage HTML")
-    report = json.loads(Path(reports["json"]).read_text())
+    reports = {"json": COVERAGE_JSON.as_posix(), "html": COVERAGE_HTML.as_posix()}
+    if not current_html:
+        problems.append("Missing or stale coverage HTML")
+    report = coverage_report()
     if report["meta"]["branch_coverage"] is not True:
         raise ValueError("Native branch measurement unavailable")
     # Native totals include all reported files, not nested function/class regions.
@@ -473,7 +500,9 @@ def artifact() -> dict[str, Any]:
         if set(tags) != filename_tags:
             raise ValueError("Wheel tags disagree with filename")
         record = info + "RECORD"
-        rows = list(csv.reader(io.StringIO(archive.read(record).decode())))
+        rows = list(csv.reader(io.StringIO(archive.read(record).decode()), strict=True))
+        if any(len(row) != 3 for row in rows):
+            raise ValueError("Invalid wheel RECORD row")
         if {row[0] for row in rows} != set(names) or len(rows) != len(names):
             raise ValueError("Incomplete wheel RECORD")
         for name, digest, size in rows:
@@ -571,6 +600,7 @@ def main() -> int:
     evidence_protected: list[Path] = []
     native_protected: list[Path] = []
     test_emitted: list[Path] = []
+    produced: dict[str, dict[Path, tuple[int, int, int, int]]] = {}
     try:
         protected = [Path(".git").absolute(), Path(".git").resolve()]
         for arguments in (
@@ -608,6 +638,12 @@ def main() -> int:
             receipt["inputs"][name]["before"] = fingerprint(path)
         if receipt["before"]["dirty"]:
             raise ValueError("Tracked candidate is dirty at start")
+        if os.environ.get("PYTEST_ADDOPTS", "").strip():
+            message = (
+                "Unset PYTEST_ADDOPTS for full verification. Run pytest directly to select tests."
+            )
+            print(message, file=sys.stderr)
+            raise ValueError(message)
         for phase in PHASES:
             if args.measurements_required and phase == "tests":
                 clear_measurements([*protected, *evidence_protected])
@@ -623,6 +659,7 @@ def main() -> int:
             emitted_before = (
                 evidence_files(evidence_root, native) if evidence_root is not None else {}
             )
+            previous = receipt_outputs(phase)
             status, output = capture(command, phase_environment)
             if status:
                 exitcode = status
@@ -651,20 +688,17 @@ def main() -> int:
                     )
                 else:
                     protect_evidence(emitted, evidence_protected)
-            if phase == "coverage-json":
+            outputs = receipt_outputs(phase)
+            if outputs:
+                protect_evidence(list(outputs), evidence_protected)
+                produced[phase] = {
+                    path: stamp for path, stamp in outputs.items() if previous.get(path) != stamp
+                }
+            if phase == "coverage-json" and produced.get(phase):
                 protect_test_databases(test_emitted, evidence_protected)
-            report = {
-                "coverage-json": Path("artifacts/coverage/coverage.json"),
-                "coverage-html": Path("artifacts/coverage/html/index.html"),
-            }.get(phase)
-            if report is not None:
-                protect_evidence([report], evidence_protected)
             if phase == "wheel":
                 protect_evidence(
-                    [
-                        *Path("dist").glob("*.whl"),
-                        *Path("artifacts/devtools/dist").glob("*.whl"),
-                    ],
+                    list(Path("artifacts/devtools/dist").glob("*.whl")),
                     evidence_protected,
                 )
             if args.measurements_required and phase == "tests":
@@ -691,15 +725,32 @@ def main() -> int:
         receipt["problems"].append(
             str(error) if not isinstance(error, OSError) else "Evidence file unavailable"
         )
+
+    def current(phase: str) -> bool:
+        return bool(produced.get(phase)) and produced[phase] == receipt_outputs(phase)
+
     attempted = {phase["name"] for phase in receipt["phases"]}
-    for field, required, collect in (
-        ("coverage", {"coverage-json"}, lambda: metrics(receipt["problems"])),
-        ("artifact", {"wheel"}, artifact),
+    for field, producer, collect in (
+        (
+            "coverage",
+            "coverage-json",
+            lambda: metrics(receipt["problems"], current("coverage-html")),
+        ),
+        ("artifact", "wheel", artifact),
     ):
-        if required <= attempted:
+        if producer in attempted:
             try:
+                if not current(producer):
+                    raise ValueError("Missing, stale or changed evidence from " + producer)
                 receipt[field] = collect()
-            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                csv.Error,
+                zipfile.BadZipFile,
+            ) as error:
                 receipt["problems"].append(
                     str(error) if not isinstance(error, OSError) else "Evidence file unavailable"
                 )

@@ -264,6 +264,74 @@ def test_v2_command_failure(repository):
 
 
 @pytest.mark.parametrize(
+    "options", ["-k 'not invalid_positive_physical_scalars'", "--lf", "tests/a.py"]
+)
+def test_full_verification_rejects_inherited_test_selection(repository, monkeypatch, options):
+    monkeypatch.setenv("PYTEST_ADDOPTS", options)
+    result, receipt = invoke(repository)
+    assert receipt is not None
+    failed(result, receipt)
+    assert result.returncode == 1
+    assert "PYTEST_ADDOPTS" in result.stderr
+    assert "PYTEST_ADDOPTS" in " ".join(receipt["problems"])
+    assert "tests" not in [phase["name"] for phase in receipt["phases"]]
+
+
+@pytest.mark.parametrize("field", ["coverage", "artifact"])
+def test_malformed_evidence_supersedes_passing_receipt(repository, field):
+    _, bin_dir = repository
+    result, previous = invoke(repository)
+    assert previous is not None
+    assert result.returncode == 0 and previous["result"] == "passed"
+    inputs = prepare_phase_inputs(bin_dir, "complete")
+    if field == "coverage":
+        path = inputs / "artifacts/coverage/coverage.json"
+        report = json.loads(path.read_text())
+        report["files"] = []
+        path.write_text(json.dumps(report))
+    else:
+        wheel = next((inputs / "dist").glob("*.whl"))
+        with zipfile.ZipFile(wheel) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        members["simrecon-1.2.0.dist-info/RECORD"] += b"\n"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            for name, data in members.items():
+                archive.writestr(name, data)
+    result, receipt = invoke(repository)
+    assert receipt is not None
+    failed(result, receipt)
+    assert result.returncode == 1 and "Traceback" not in result.stderr
+    assert receipt[field] is None
+    assert receipt["artifact" if field == "coverage" else "coverage"] is not None
+
+
+@pytest.mark.parametrize("stale_phase", ["coverage-json", "coverage-html", "wheel"])
+def test_successful_noop_cannot_claim_prior_evidence(repository, stale_phase):
+    _, bin_dir = repository
+    result, previous = invoke(repository)
+    assert previous is not None
+    assert result.returncode == 0 and previous["result"] == "passed"
+    # Preserve previous outputs, then rerun all producers except the selected one.
+    command = bin_dir / "make"
+    command.rename(bin_dir / "make.original")
+    command.write_text(
+        "#!/bin/sh\n"
+        f'for arg do case "$arg" in coverage-clean|{stale_phase}) exit 0;; esac; done\n'
+        'exec "$0.original" "$@"\n'
+    )
+    command.chmod(0o755)
+    result, receipt = invoke(repository)
+    assert receipt is not None
+    failed(result, receipt)
+    assert result.returncode == 1
+    assert [(p["name"], p["returncode"]) for p in receipt["phases"]] == [
+        (name, 0) for name in PHASES
+    ]
+    assert (receipt["artifact"] is None) == (stale_phase == "wheel")
+    assert (receipt["coverage"] is None) == (stale_phase == "coverage-json")
+
+
+@pytest.mark.parametrize(
     "mode",
     [
         "missing-json",
