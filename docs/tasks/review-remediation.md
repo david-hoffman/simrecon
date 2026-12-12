@@ -173,3 +173,53 @@ findings supersede readiness of the first candidate.
   use rational arithmetic on the binary64 inputs. Transfer weighting uses
   bounded integer power differences. These choices do not imply exact
   real arithmetic for the rest of the pipeline.
+
+### Second independent review and corrective scope
+
+The second candidate `c1208f4` passed 13 local phases on Debian with 3,897
+tests and 49 warnings. Receipt SHA-256
+`1205c5b4f08c5c7626a880e7b5cda17440109e21b0181d7c8f075ab7ea2fa70f`.
+The bounded review accepted the tooling. Independent scientific review
+found further decision failures. The new acceptance checks cover these
+cases and retain the prior positive and negative controls.
+
+- The same two blind authors added 13 numerical and six boundary cases.
+  Fresh B accepted the six, SHA-256
+  `40d967476134fcc3e7a965e436763fdba97031437ba51e2103dcfdd6ee356d77`.
+  The first numerical review accepted 11 decisions but identified two
+  precision assertions that went beyond the standalone sampling contract.
+  The author bounded the direct value error by four binary64 roundoffs at
+  scale three. A fresh reviewer accepted the change, SHA-256
+  `c82d38c3adfe5cdc687558dd161fdc554377eb49f08079a4c66a81df5a0be3f6`.
+  The revised tests gave 17 failures and 75 passes on the second candidate.
+  The required invalid-address and singularity rejections remain exact.
+- The coordinator also reproduced three cases of invalid original real
+  declarations at the square bead entry. Boundary A and a fresh B extended
+  the original limits to cover those three failures under CE03. Accepted
+  file SHA-256
+  `d6639bdce5f1d39ca944dc5b805e7167f63508ff6d88643341ea1d53064da08a`.
+  All 95 numerical and boundary checks passed after correction. Frozen
+  tests tree `c86bcc32ea8c39d8ed94b8c35a7dbd8479f7adb6`. The cumulative
+  blind review count is twelve, including four in this round.
+- Four continuing implementation owners covered camera and Fourier sums,
+  bead signs, constant interpolation and scalar validation. Mirrored sine
+  weights preserve signed sums, small slopes survive power-of-two scaling,
+  and exact spatial repeats constrain the available Fourier bins. At an
+  integer-centered uncompensated sign ambiguity, the phase images are kept
+  to resolve complete cycles before rounding trigonometric terms. Higher
+  work and memory on this path remain a limit. In both transfer layouts,
+  every address is validated before taking a constant on the active face.
+  The direct inputs are checked at their original precision.
+- A local Ubuntu 24.04 container is available for the last gate. The trusted
+  host certificate bundle resolved the first container preflight's package
+  certificate error. The run uses an isolated checkout and home plus the
+  read-only pinned toolchain. CI remains a separate observation. The external
+  handoff owns the final candidate, cost measurements and independent verdicts.
+- A six-plane 256 by 256 public timing probe found a roughly sixteenfold
+  cost for signed frames with varying slopes. The acquisition owner added
+  a faster exact product calculation after checking the subtraction, count
+  precision and exponent bounds. Splitting a 53-bit weight into 27 and 26
+  bits makes each product with a 24-bit count exactly representable before
+  summation. The other signed cases keep the slower residual calculation.
+  The same 95 focused cases passed again. This is a local synthetic timing
+  comparison, with no throughput guarantee for whole acquisitions.
