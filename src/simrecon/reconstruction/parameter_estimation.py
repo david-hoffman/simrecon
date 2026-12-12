@@ -48,6 +48,30 @@ _INTP = int(np.iinfo(np.intp).max)
 _F32 = float(np.finfo(np.float32).max)
 _REFERENCE = (_BAND_REFERENCE[1], _BAND_REFERENCE[2], _BAND_REFERENCE[0], *_BAND_REFERENCE[3:])
 
+# Use the square of the smallest binary64 unit for the signed Parseval sum.
+# Less than one unit is lost per division. Even after 2*N terms and the
+# unnormalized inverse's factor N, N <= 2**31-1 puts the total error below
+# 2**-2085, far smaller than a single binary64 subnormal.
+_POWER_BITS = 2 * (sys.float_info.mant_dig - sys.float_info.min_exp)
+
+
+def _power_ratio(value: complex) -> tuple[int, int]:
+    """Square the two binary64 components without first rounding their norm."""
+    x, dx = value.real.as_integer_ratio()
+    y, dy = value.imag.as_integer_ratio()
+    # Both denominators are powers of two.
+    d = max(dx, dy)
+    return (x * (d // dx)) ** 2 + (y * (d // dy)) ** 2, d * d
+
+
+def _weighted_power(band: complex, primary: complex, other: complex) -> int:
+    """Return |band|² |other|² / (|primary|² + |other|²) in fixed units."""
+    b, db = _power_ratio(band)
+    p, dp = _power_ratio(primary)
+    o, do = _power_ratio(other)
+    # Both transfers have already passed their strictly positive thresholds.
+    return (b * o * dp << _POWER_BITS) // (db * (p * do + o * dp))
+
 
 class ParameterEstimationError(SimreconError):
     """Invalid estimation input or undefined finite estimation operation."""
@@ -81,11 +105,12 @@ class _OverlapDescriptor:
 
 @dataclass(frozen=True)
 class _WorkingOverlap:
-    """Only the frozen spatial pair survives until the last fit using it."""
+    """Frozen spatial pair and its signed energy difference for subsequent fits."""
 
     index: int
     orders: tuple[int, int]
     spatial: _Array
+    scaled_difference: int
 
 
 @dataclass(frozen=True)
@@ -465,7 +490,7 @@ class _ParameterEstimator:
 
     def build_order_overlap(
         self, carrier: _Array, order: int, purpose: str, lower: int = 0
-    ) -> _Overlap | _WorkingOverlap:
+    ) -> _WorkingOverlap:
         """Construct and record the two transfer-weighted order overlaps.
 
         Parameters
@@ -479,10 +504,10 @@ class _ParameterEstimator:
 
         Returns
         -------
-        _Overlap
-            Read-only Fourier/spatial arrays of shape (2, Z, Y, X), the actual
-            write mask, and an owned carrier copy. Side zero weights the lower
-            band by the shifted higher transfer; side one reverses the roles.
+        _WorkingOverlap
+            Read-only spatial pair of shape (2, Z, Y, X) and its signed
+            energy difference for regression. Full capture also records the
+            Fourier pair, actual write mask and an owned carrier copy.
 
         Notes
         -----
@@ -499,6 +524,7 @@ class _ParameterEstimator:
         # The selected 3D map weights the higher-order threshold by five;
         # true 2D uses one. These are amplitude tests, not extra band weights.
         higher_multiplier = 1 if nz == 1 else 5
+        difference = 0
         _finite(delta, "order carrier separation")
         for i in range(ny):
             fy = (i if i <= ny // 2 else i - ny) * self.grid.dy
@@ -514,6 +540,7 @@ class _ParameterEstimator:
                 for side, shifted in ((0, minus), (1, plus)):
                     if math.hypot(*shifted) > self.radial:
                         continue
+                    nyquist_power = 0
                     for z in range(-self.cutoff, self.cutoff + 1):
                         if z == 0 and self.omit:
                             continue
@@ -529,24 +556,31 @@ class _ParameterEstimator:
                             continue
                         denominator = math.sqrt(abs(primary) ** 2 + abs(other) ** 2)
                         _finite(denominator, "overlap denominator")
-                        value = (
-                            self.reconstruct_complex_band(lower if side == 0 else order, z, i, j)
-                            * other
-                            / denominator
-                        )
+                        band = self.reconstruct_complex_band(lower if side == 0 else order, z, i, j)
+                        value = band * other / denominator
                         _finite(value, "weighted overlap")
                         fourier[side, z % nz, i, j] = value
                         if written is not None:
                             written[side, z % nz, i, j] = True
+                        if purpose != "coarse":
+                            power = _weighted_power(band, primary, other)
+                            signed_power = power if side == 0 else -power
+                            if 2 * abs(z) == nz:
+                                # Both axial endpoints address one bin. Only
+                                # the last successful write contributes.
+                                nyquist_power = signed_power
+                            else:
+                                difference += signed_power
+                    difference += nyquist_power
         # Undo NumPy's inverse normalization to retain the native overlap sum.
         axes = (2, 3) if nz == 1 else (1, 2, 3)
         spatial = np.fft.ifftn(fourier, axes=axes) * (nx * ny * nz)
         _finite(spatial, "overlap inverse transform")
         for array in (fourier, spatial):
             array.flags.writeable = False
+        index = len(self.overlaps)
         if compact:
             _extent(carrier.shape, carrier.dtype.itemsize)
-            index = len(self.overlaps)
             _append(
                 self.overlaps,
                 _OverlapDescriptor(
@@ -558,26 +592,26 @@ class _ParameterEstimator:
                     (float(carrier[0]), float(carrier[1])),
                 ),
             )
-            return _WorkingOverlap(index, (lower, order), spatial)
-        assert written is not None
-        written.flags.writeable = False
-        result = _Overlap(
-            len(self.overlaps),
-            self.t,
-            self.d,
-            purpose,
-            (lower, order),
-            _owned(carrier),
-            fourier,
-            spatial,
-            written,
-        )
-        _append(self.overlaps, result)
-        return result
+        else:
+            assert written is not None
+            written.flags.writeable = False
+            result = _Overlap(
+                index,
+                self.t,
+                self.d,
+                purpose,
+                (lower, order),
+                _owned(carrier),
+                fourier,
+                spatial,
+                written,
+            )
+            _append(self.overlaps, result)
+        return _WorkingOverlap(index, (lower, order), spatial, difference * (nx * ny * nz))
 
     def fit_overlap_modulation(
         self,
-        build: _Overlap | _WorkingOverlap,
+        build: _WorkingOverlap,
         carrier: _Array,
         stage: str,
         remake: bool,
@@ -588,7 +622,7 @@ class _ParameterEstimator:
 
         Parameters
         ----------
-        build : _Overlap
+        build : _WorkingOverlap
             Fixed lower/higher spatial arrays and their order pair.
         carrier : numpy.ndarray
             Fundamental (kx, ky), cycles/um, for the positive centered ramp.
@@ -637,11 +671,18 @@ class _ParameterEstimator:
             raise ParameterEstimationError("no lower overlap energy (SX)")
         if sy <= 0:
             raise ParameterEstimationError("no higher overlap energy (SY)")
-        if sx == sy:
+        # Parseval gives SX-SY before rounding the weighted complex components,
+        # the inverse transform or the separate energy sums. Subtract before
+        # rounding to retain gaps from a one-ulp change in a band component.
+        spectral_difference = build.scaled_difference / (1 << _POWER_BITS)
+        if spectral_difference == 0:
             raise ParameterEstimationError("equal-energy combined-fit singularity")
         forward = cross / sx
         reverse = cross.conjugate() / sy
         difference = sx - sy
+        # Keep the original spatial arithmetic whenever it resolves the sign.
+        if difference == 0 or (difference > 0) != (spectral_difference > 0):
+            difference = spectral_difference
         numerator = 2 * abs(cross)
         ratio = numerator / difference
         _finite((difference, numerator, ratio), "combined regression ratio")
