@@ -408,3 +408,38 @@ def test_prepared_bands_optics_bounds_apply_before_rounding(consumer: str, field
     error = sr.ParameterEstimationError if consumer == "estimate" else sr.ReconstructionError
     with pytest.raises(error, match=r"(?i)immersion|aperture|\bNA\b|optic|index"):
         consume()
+
+
+@pytest.mark.parametrize("field", ["immersion_index", "numerical_aperture"])
+def test_inactive_acquisition_optics_enforce_supplied_bounds(field: str) -> None:
+    """CE06 §2 validates even unused optics before any binary64 rounding."""
+    from c_acquisition_fixture import optics
+
+    raw = raw_pattern()
+    limit = Fraction(2) if field == "immersion_index" else Fraction(3, 2)
+    kwargs = options(**optics(immersion_index=limit, numerical_aperture=Fraction(3, 2)))
+    control = sr.prepare_acquisition_bands(raw, **kwargs)
+    assert np.isfinite(control.quadratures).all()
+    assert dict(control.resolved_settings)[field] == limit
+    excess = limit + Fraction(1, 2**60)
+    assert excess > limit and float(excess) == float(limit)
+    kwargs[field] = excess
+    with pytest.raises(sr.AcquisitionModeError, match=".+"):
+        sr.prepare_acquisition_bands(raw, **kwargs)
+
+
+@pytest.mark.parametrize("acquisition", [False, True], ids=["CE02", "CE06"])
+@pytest.mark.parametrize("equalize", [False, True])
+def test_subnormal_slope_preserves_normal_camera_sums(acquisition: bool, equalize: bool) -> None:
+    raw = np.full((1, 1, 3, 2, 2, 2), 2.0**100, dtype=np.float32)
+    slope = np.full((2, 2), 2.0**-1074, dtype=np.float64)
+    kwargs = preparation_options(norders=2, flatfield_slope=slope, equalize=equalize)
+    if acquisition:
+        bands = sr.prepare_acquisition_bands(raw, acquisition_mode="3d", **kwargs)
+    else:
+        bands = sr.prepare_bands(raw, **kwargs)
+    # alpha=1/8. The slope times counts is exactly 2**-974, so the corrected
+    # pixels are 2**-977 and each four-pixel sum is the normal binary64 2**-975.
+    # All six identical planes have unit gain, including when equalization runs.
+    np.testing.assert_array_equal(bands.frame_sums, np.full((1, 1, 3, 2), 2.0**-975))
+    np.testing.assert_array_equal(bands.equalization_gains, np.ones((1, 1, 3, 2)))
