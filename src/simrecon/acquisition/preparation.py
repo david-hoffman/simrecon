@@ -9,9 +9,8 @@ Only root-facade exports are supported public APIs.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from itertools import chain
 from numbers import Integral, Real
 from typing import Any
 
@@ -316,20 +315,42 @@ def _camera_scales(alpha: float) -> tuple[float, float]:
     return math.ldexp(0.5, exponent), 2 * fraction
 
 
-def _subtract_offsets(raw: FloatArray, background: FloatArray, extra: float) -> None:
+def _subtract_offsets(raw: FloatArray, background: FloatArray, extra: float) -> FloatArray:
     """Retain the low part of the first subtraction when applying an offset."""
-    if extra == 0:
-        raw -= background
-        return
-    # TwoSum on raw and -background. A later offset can cancel the entire
-    # rounded difference. Reuse raw for the two operands' combined residual.
     difference = raw - background
+    if extra == 0:
+        return difference
+    # TwoSum on raw and -background. A later offset can cancel the entire
+    # rounded difference. Recover the two operands' combined residual.
     part = difference - raw
-    raw -= difference - part
+    residual = difference - part
+    np.subtract(raw, residual, out=residual)
     part += background
-    raw -= part
+    residual -= part
     difference -= extra
-    raw += difference
+    difference += residual
+    return difference
+
+
+def _signed_camera_terms(
+    raw: FloatArray, background: FloatArray, extra: float, weights: FloatArray
+) -> Iterator[float]:
+    """Stream products and their low parts without storing residual planes."""
+    for x, b, w in zip(
+        memoryview(raw.ravel()), background.flat, memoryview(weights.ravel()), strict=True
+    ):
+        for offset in (float(b), extra):
+            if offset:
+                difference = x - offset
+                residual = math.fsum((x, -offset, -difference))
+                if residual:
+                    product = w * residual
+                    yield product
+                    yield math.fma(w, residual, -product)
+                x = difference
+        product = w * x
+        yield product
+        yield math.fma(w, x, -product)
 
 
 def _camera_products(
@@ -342,21 +363,17 @@ def _camera_products(
     multiple: bool = False,
 ) -> tuple[FloatArray, Iterable[float]]:
     """Correct an owned raw plane and retain the terms of its signed sum."""
-    _subtract_offsets(raw, background, extra)
+    corrected = _subtract_offsets(raw, background, extra)
     weights = np.multiply(slope, pixel_scale, order="C")
-    corrected = weights * raw
+    corrected *= weights
     _finite(corrected, "camera correction")
-    values = memoryview(corrected.ravel())
     # A single one-sign plane cannot cancel. Multiple off exposures can
-    # cancel across planes, even if each has only one sign. Unit slopes
-    # require only the exact power-of-two scaling in either case.
-    if (not multiple and not corrected.min() < 0 < corrected.max()) or np.all(slope == 1):
-        return corrected, values
-    # Fused multiply-add recovers the rounding error of each product.
-    # Include both parts in one accurate reduction, even across exposures.
-    factors = zip(memoryview(raw.ravel()), memoryview(weights.ravel()), values, strict=True)
-    terms = chain.from_iterable((p, math.fma(x, y, -p)) for x, y, p in factors)
-    return corrected, terms
+    # cancel across planes. Uncorrected counts need only dyadic scaling.
+    if (not multiple and not corrected.min() < 0 < corrected.max()) or (
+        extra == 0 and not background.any() and np.all(slope == 1)
+    ):
+        return corrected, memoryview(corrected.ravel())
+    return corrected, _signed_camera_terms(raw, background, float(extra), weights)
 
 
 def _finish_camera_frame(
