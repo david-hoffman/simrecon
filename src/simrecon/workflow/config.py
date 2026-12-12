@@ -7,7 +7,14 @@ from typing import Any
 
 import numpy as np
 
-from ..acquisition.layout import AcquisitionModeError, extent, output_extents, scalar, zoom
+from ..acquisition.layout import (
+    AcquisitionModeError,
+    _optics_value,
+    extent,
+    output_extents,
+    scalar,
+    zoom,
+)
 from ..acquisition.preparation import _is_integer_scalar, _raw_samples
 from ..models import SimreconError
 from .result import WorkflowError, raise_workflow_error
@@ -173,11 +180,11 @@ def _optics(value: Any, name: str = "optics") -> dict[str, Any]:
     result["wavelength_nm"] = _integer(result["wavelength_nm"], name + ".wavelength_nm")
     if result["wavelength_nm"] > 32767:
         raise_workflow_error("config", f"{name}.wavelength_nm exceeds signed short domain")
+    na, immersion = result["numerical_aperture"], result["immersion_index"]
     for key in _OPTICS_KEYS[1:]:
         result[key] = _scalar(result[key], name + "." + key, positive=True)
-    if not 1 <= result["immersion_index"] <= 2 or result["numerical_aperture"] > min(
-        2, result["immersion_index"]
-    ):
+    declared_index = _optics_value(immersion)
+    if not 1 <= declared_index <= 2 or not 0 < _optics_value(na) <= declared_index:
         raise_workflow_error("config", f"{name} is outside the optical domain")
     return result
 

@@ -30,6 +30,7 @@ from .layout import (
     ModeEvent,
     _capture_policy,
     _finish_owned,
+    _optics_value,
     append,
     array_metadata,
     event,
@@ -243,9 +244,10 @@ def _optics(
     index = None if immersion is None else scalar(immersion, "immersion_index", positive=True)
     if wave is not None and wave > 32767:
         raise AcquisitionModeError("wavelength_nm exceeds signed short range")
-    if index is not None and not 1 <= index <= 2:
+    aperture_limit = 2 if immersion is None else _optics_value(immersion)
+    if not 1 <= aperture_limit <= 2:
         raise AcquisitionModeError("immersion_index must lie in [1,2]")
-    if aperture is not None and aperture > min(2, 2 if index is None else index):
+    if na is not None and not 0 < _optics_value(na) <= aperture_limit:
         raise AcquisitionModeError("numerical_aperture exceeds physical domain")
     return wave, aperture, index
 
