@@ -9,7 +9,7 @@ docs/architecture/reconstruction-walkthrough.md#axes-units-and-fourier-conventio
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial, wraps
+from functools import wraps
 from math import asin, atan, ceil, cos, floor, hypot, isfinite, pi, sin
 from numbers import Integral, Real
 from typing import Any, cast
@@ -167,14 +167,11 @@ def _i32(value: int, name: str = "source integer intermediate") -> int:
     return value
 
 
-def _integer(value: Any, name: str, minimum: int = 0, *, require_actual: bool = False) -> int:
+def _integer(value: Any, name: str, minimum: int = 0) -> int:
     """Resolve a nonboolean integral setting within signed32 and its lower bound."""
-    valid = (
-        not issubclass(type(value), (bool, np.bool_)) and issubclass(type(value), Integral)
-        if require_actual
-        else not isinstance(value, (bool, np.bool_)) and isinstance(value, Integral)
-    )
-    if not valid:
+    if issubclass(type(value), (bool, np.bool_, np.timedelta64)) or not issubclass(
+        type(value), Integral
+    ):
         raise OtfError(f"{name} must be an integer")
     result = _i32(int(value), name)
     if result < minimum:
@@ -182,37 +179,21 @@ def _integer(value: Any, name: str, minimum: int = 0, *, require_actual: bool = 
     return result
 
 
-def _scalar(
-    value: Any,
-    name: str,
-    *,
-    positive: bool = False,
-    require_actual: bool = False,
-    widen_signed_magnitude: bool = False,
-) -> float:
+def _scalar(value: Any, name: str, *, positive: bool = False) -> float:
     """Resolve a finite real setting within float32 magnitude, optionally positive."""
-    valid = (
-        not issubclass(type(value), (bool, np.bool_)) and issubclass(type(value), Real)
-        if require_actual
-        else not isinstance(value, (bool, np.bool_)) and isinstance(value, Real)
-    )
-    if not valid:
+    if issubclass(type(value), (bool, np.bool_, np.timedelta64)) or not issubclass(
+        type(value), Real
+    ):
         raise OtfError(f"{name} must be a finite real scalar")
-    magnitude_input = value
-    if require_actual and issubclass(type(value), np.generic):
-        scalar_value = cast("np.generic[Any]", value)
-        if scalar_value.dtype.char == "e" or (
-            widen_signed_magnitude and scalar_value.dtype.kind == "i"
-        ):
-            # Compare half values and signed magnitudes without input-width overflow.
-            magnitude_input = np.generic.item(scalar_value)
-    magnitude: Any = abs(magnitude_input)
-    if magnitude > _F32_MAX:
+    if issubclass(type(value), np.generic):
+        # Compare half values and signed magnitudes without input-width overflow.
+        value = np.generic.item(cast("np.generic[Any]", value))
+    if abs(value) > _F32_MAX:
         raise OtfError(f"{name} exceeds float32 magnitude")
     result = float(value)
     if not isfinite(result) or (positive and result <= 0):
         raise OtfError(f"{name} is outside its finite physical representation")
-    if require_actual and abs(result) > _F32_MAX:
+    if abs(result) > _F32_MAX:
         raise OtfError(f"{name} exceeds float32 magnitude")
     return result
 
@@ -248,11 +229,11 @@ def _values(
     *,
     exact: bool,
     complex_ok: bool = False,
-    wide_bound: bool = False,
 ) -> None:
     """Check source-float magnitude and optional exact float32/complex64 values."""
     _finite(array, name)
-    bound = np.float64(_F32_MAX) if wide_bound else _F32_MAX
+    # A Python float would be narrowed to the array dtype for a half input.
+    bound = np.float64(_F32_MAX)
     if complex_ok:
         if (np.abs(np.real(array)) > bound).any() or (np.abs(np.imag(array)) > bound).any():
             raise OtfError(f"{name} exceeds complex64 magnitude")
@@ -373,7 +354,7 @@ def _matches_transfer_reference(reference: Any) -> bool:
     return True
 
 
-def validate_optical_transfer(transfer: Any, *, require_actual: bool = False) -> _Transfer:
+def validate_optical_transfer(transfer: Any, *, require_actual: bool = False) -> _CheckedTransfer:
     """Validate a transfer record without copying or quantizing its samples.
 
     Parameters
@@ -382,14 +363,13 @@ def validate_optical_transfer(transfer: Any, *, require_actual: bool = False) ->
         Complete finite, owned, read-only complex128 tables and source metadata.
         Unlike declaration input, computed samples need not be complex64-exact.
     require_actual : bool, optional
-        Use actual Python/NumPy types and base descriptors when validating
-        acquisition/workflow inputs rather than trusting advertised attributes.
+        Include detailed layout mismatch diagnostics for acquisition/workflow inputs.
 
     Returns
     -------
-    OpticalTransfer or _CheckedTransfer
-        The original record, or checked metadata borrowing the same sample
-        storage. Neither path changes the caller's arrays or normalizes values.
+    _CheckedTransfer
+        Validated metadata with binary64 increments, borrowing the checked
+        sample storage for every interpolation in the current call.
 
     Raises
     ------
@@ -403,48 +383,32 @@ def validate_optical_transfer(transfer: Any, *, require_actual: bool = False) ->
     See
     docs/architecture/reconstruction-walkthrough.md#optical-transfer-explicit-tables-or-bead-calibration.
     """
-    transfer_type_valid = (
-        issubclass(type(transfer), OpticalTransfer)
-        if require_actual
-        else isinstance(transfer, OpticalTransfer)
-    )
-    if not transfer_type_valid:
+    if not issubclass(type(transfer), OpticalTransfer):
         raise OtfError("transfer must be an OpticalTransfer record")
     array = transfer.samples
-    array_type_valid = (
-        issubclass(type(array), np.ndarray) if require_actual else isinstance(array, np.ndarray)
-    )
-    if not array_type_valid:
+    if not issubclass(type(array), np.ndarray):
         raise OtfError("transfer samples must be an owned complex128 array")
     layout = transfer.layout
-    if require_actual:
-        if not issubclass(type(layout), str):
-            raise OtfError("unsupported transfer layout; use radial or full")
-        layout = str.__str__(layout)
-    samples = np.asarray(array) if require_actual else array
+    if not issubclass(type(layout), str):
+        raise OtfError("unsupported transfer layout; use radial or full")
+    layout = str.__str__(layout)
+    samples = np.asarray(array)
     _table_shape(samples, layout, describe_layout_mismatch=require_actual)
-    flags = np.ndarray.flags.__get__(array) if require_actual else array.flags
+    flags = np.ndarray.flags.__get__(array)
     if samples.dtype != np.complex128 or flags.writeable or not flags.owndata:
         raise OtfError("transfer samples must be owned, read-only complex128")
     _finite(samples, "transfer samples")
-    dkr = _scalar(transfer.dkr_cyc_um, "transfer dkr", positive=True, require_actual=require_actual)
-    dkz = _scalar(transfer.dkz_cyc_um, "transfer dkz", positive=True, require_actual=require_actual)
-    norders = _integer(transfer.norders, "norders", 1, require_actual=require_actual)
+    dkr = _scalar(transfer.dkr_cyc_um, "transfer dkr", positive=True)
+    dkz = _scalar(transfer.dkz_cyc_um, "transfer dkz", positive=True)
+    norders = _integer(transfer.norders, "norders", 1)
     if norders != samples.shape[0]:
         raise OtfError("transfer norders disagrees with samples")
     revision = transfer.source_revision
-    if require_actual:
-        if not issubclass(type(revision), str) or str.__str__(revision) != "SVN307":
-            raise OtfError("invalid transfer source identity: source_revision")
-        if not _matches_transfer_reference(transfer.reference_sha256):
-            raise OtfError("invalid transfer source identity: reference_sha256")
-        return _CheckedTransfer(samples, layout, dkr, dkz, norders)
-    if revision != "SVN307":
-        raise OtfError("invalid transfer source identity")
-    reference = transfer.reference_sha256
-    if reference != _REFERENCE:
-        raise OtfError("invalid transfer source identity")
-    return transfer
+    if not issubclass(type(revision), str) or str.__str__(revision) != "SVN307":
+        raise OtfError("invalid transfer source identity: source_revision")
+    if not _matches_transfer_reference(transfer.reference_sha256):
+        raise OtfError("invalid transfer source identity: reference_sha256")
+    return _CheckedTransfer(samples, layout, dkr, dkz, norders)
 
 
 def _floor32(value: float) -> int:
@@ -740,17 +704,17 @@ def interpolate_transfer_queries(
     return result
 
 
-def _bins(value: Any, name: str, length: int, *, require_actual: bool = False) -> tuple[int, ...]:
+def _bins(value: Any, name: str, length: int) -> tuple[int, ...]:
     """Resolve a fixed-length sequence of nonnegative signed32 integer bounds."""
     if isinstance(value, (str, bytes)):
         raise OtfError(f"{name} must be an integer sequence")
     items = tuple(value)
     if len(items) != length:
         raise OtfError(f"{name} requires {length} integers")
-    return tuple(_integer(item, name, require_actual=require_actual) for item in items)
+    return tuple(_integer(item, name) for item in items)
 
 
-def _map(value: Any, name: str, shape: tuple[int, ...], *, wide_bound: bool = False) -> _F64 | None:
+def _map(value: Any, name: str, shape: tuple[int, ...]) -> _F64 | None:
     """Copy an optional finite real correction map to writable float64 storage."""
     if value is None:
         return None
@@ -758,7 +722,7 @@ def _map(value: Any, name: str, shape: tuple[int, ...], *, wide_bound: bool = Fa
     if array.shape != shape:
         raise OtfError(f"{name} must have shape {shape}")
     _extent(shape, 8)
-    _values(array, name, exact=False, wide_bound=wide_bound)
+    _values(array, name, exact=False)
     return np.array(array, dtype=np.float64, copy=True)
 
 
@@ -943,6 +907,22 @@ def signed_fourier_indices(length: int) -> _F64:
     return np.where(indices <= length // 2, indices, indices - length)
 
 
+def _project_lateral_even_inplace(shifted: _F64) -> None:
+    """Apply the axial conjugate projection exactly in integer-centered space.
+
+    For real data, conj(F[-kz,ky,kx]) = F[kz,-ky,-kx]. Averaging that with
+    F[kz,ky,kx] transforms the lateral even part. The real sphere divisor is
+    even in kz, so projection commutes with compensation and radial averaging.
+    Removing the odd part here preserves its exact null through the FFT.
+    """
+    p, z, ny, nx = shifted.shape
+    reflection = np.ix_(-np.arange(ny), -np.arange(nx))
+    for slot, section in np.ndindex(p, z):
+        plane = shifted[slot, section]
+        plane += plane[reflection]
+        plane *= 0.5
+
+
 def build_bead_radial_quadratures(
     spatial: _F64,
     center: _F64,
@@ -981,7 +961,8 @@ def build_bead_radial_quadratures(
     Notes
     -----
     The forward transform is an unnormalized negative-exponential sum over
-    true Z,Y,X; the positive ramp recenters all three axes before compensation.
+    true Z,Y,X. A circular shift and positive residual ramp recenter all
+    three axes before compensation.
     Sphere shifts use order/(maximum_order*spacing), not native radius alone.
     Average actual stored x-half cells by rounded integer radius, without
     full-plane weights. Then project axial conjugate pairs, making z=0 and
@@ -990,13 +971,23 @@ def build_bead_radial_quadratures(
     docs/architecture/reconstruction-walkthrough.md#optical-transfer-explicit-tables-or-bead-calibration.
     """
     p, z, ny, nx = spatial.shape
-    transformed = rfftn(spatial, axes=(1, 2, 3))
+    # Implement whole-pixel phase factors by exact periodic permutations.
+    whole = np.rint(center).astype(np.intp)
+    shifted = np.roll(spatial, -whole, axis=(3, 2, 1))
+    residual = center - whole
+    fractional = bool(residual.any())
+    if not fractional:
+        # A fractional ramp can mix odd components into the projected real
+        # part, including at the self-paired positive axial Nyquist.
+        _project_lateral_even_inplace(shifted)
+    transformed = cast(_C128, rfftn(shifted, axes=(1, 2, 3)))
+    del shifted
     x = np.arange(nx // 2 + 1, dtype=np.float64)[None, None, :]
     y = signed_fourier_indices(ny)[None, :, None]
     axial = signed_fourier_indices(z)[:, None, None]
-    transformed *= np.exp(
-        2j * pi * (x * center[0] / nx + y * center[1] / ny + axial * center[2] / z)
-    )
+    if fractional:
+        dx, dy, dz = residual
+        transformed *= np.exp(2j * pi * (x * dx / nx + y * dy / ny + axial * dz / z))
     if compensate:
         for slot in range(p):
             order = (slot + 1) // 2
@@ -1344,29 +1335,22 @@ def prepare_bead_otf(
     _extent(array.shape, 8)
     _extent((p, z, n, x // 2 + 1), 16)
     _extent((p, x // 2 + 1, z), 16)
-    resolve_scalar = partial(
-        _scalar, require_actual=added_geometry, widen_signed_magnitude=added_geometry
-    )
     scalars = {
-        "dxy_um": resolve_scalar(dxy_um, "dxy_um", positive=True),
-        "dz_um": resolve_scalar(dz_um, "dz_um", positive=True),
-        "linespacing_um": resolve_scalar(linespacing_um, "linespacing_um", positive=True),
-        "bead_diameter_um": resolve_scalar(bead_diameter_um, "bead_diameter_um"),
-        "carrier_angle_rad": resolve_scalar(carrier_angle_rad, "carrier_angle_rad"),
-        "numerical_aperture": resolve_scalar(
-            numerical_aperture, "numerical_aperture", positive=True
-        ),
-        "immersion_index": resolve_scalar(immersion_index, "immersion_index", positive=True),
+        "dxy_um": _scalar(dxy_um, "dxy_um", positive=True),
+        "dz_um": _scalar(dz_um, "dz_um", positive=True),
+        "linespacing_um": _scalar(linespacing_um, "linespacing_um", positive=True),
+        "bead_diameter_um": _scalar(bead_diameter_um, "bead_diameter_um"),
+        "carrier_angle_rad": _scalar(carrier_angle_rad, "carrier_angle_rad"),
+        "numerical_aperture": _scalar(numerical_aperture, "numerical_aperture", positive=True),
+        "immersion_index": _scalar(immersion_index, "immersion_index", positive=True),
     }
     if scalars["bead_diameter_um"] < 0:
         raise OtfError("bead diameter must be nonnegative")
     if scalars["numerical_aperture"] > scalars["immersion_index"]:
         raise OtfError("numerical aperture exceeds immersion index")
-    wavelength = _integer(wavelength_nm, "wavelength_nm", 1, require_actual=added_geometry)
+    wavelength = _integer(wavelength_nm, "wavelength_nm", 1)
     background = (
-        None
-        if background_counts is None
-        else resolve_scalar(background_counts, "background_counts")
+        None if background_counts is None else _scalar(background_counts, "background_counts")
     )
     if background is not None and background < 0:
         raise OtfError("background_counts must be nonnegative")
@@ -1387,23 +1371,17 @@ def prepare_bead_otf(
             raise OtfError(f"{name} must be a boolean")
     if compensate_bead and (p == 1 or scalars["bead_diameter_um"] == 0):
         raise OtfError("single-phase or zero-diameter bead compensation is unsupported")
-    start = _integer(fix_radial_from, "fix_radial_from", require_actual=added_geometry)
-    bins = _bins(cleanup_axial_bins, "cleanup_axial_bins", 3, require_actual=added_geometry)
-    origin = (
-        None
-        if origin_fit_bins is None
-        else _bins(origin_fit_bins, "origin_fit_bins", 2, require_actual=added_geometry)
-    )
+    start = _integer(fix_radial_from, "fix_radial_from")
+    bins = _bins(cleanup_axial_bins, "cleanup_axial_bins", 3)
+    origin = None if origin_fit_bins is None else _bins(origin_fit_bins, "origin_fit_bins", 2)
     if origin is not None and not 1 <= origin[0] < origin[1] <= x // 2:
         raise OtfError("origin fit needs 1<=a<b<=N/2")
-    camera = _map(background_map, "background_map", (n, x), wide_bound=added_geometry)
-    slopes = _map(slope_map, "slope_map", (n, x), wide_bound=added_geometry)
+    camera = _map(background_map, "background_map", (n, x))
+    slopes = _map(slope_map, "slope_map", (n, x))
     if (camera is None) != (slopes is None):
         raise OtfError("background and slope maps must be supplied together")
-    exposures = _map(
-        exposure_background_counts, "exposure_background_counts", (z, p), wide_bound=added_geometry
-    )
-    _values(array, "raw", exact=True, wide_bound=added_geometry)
+    exposures = _map(exposure_background_counts, "exposure_background_counts", (z, p))
+    _values(array, "raw", exact=True)
     dkr = 1 / (n * scalars["dxy_um"])
     dkz = 1 / (z * scalars["dz_um"])
     _scalar(dkr, "derived transfer dkr", positive=True)
@@ -1438,10 +1416,12 @@ def prepare_bead_otf(
                 b = plane[np.ix_(border, border_x)].mean()
             backgrounds[section, phase] = b
             apodize_bead_edges_inplace(plane)
+            del plane
     # Center the edge-treated observations before subtracting the chosen offsets.
     center = locate_bead_center(images)
     images -= backgrounds.T[:, :, None, None]
     separated, phases = separate_bead_phase_quadratures(images)
+    del images
     radial = build_bead_radial_quadratures(
         separated,
         center,
