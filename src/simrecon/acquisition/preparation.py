@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from itertools import chain
 from numbers import Integral, Real
 from typing import Any
 
@@ -394,20 +395,21 @@ def _camera_products(
     # With unit slopes and a single exact subtraction only the common
     # power-of-two scale remains. Both reverse checks make the TwoSum
     # residual identically zero, even for a signed frame.
-    if (
+    exact_difference = (
         width != -1
         and extra == 0
-        and np.all(slope == 1)
         and np.array_equal(raw - corrected, background)
         and np.array_equal(corrected + background, raw)
-    ):
+    )
+    if exact_difference and np.all(slope == 1):
         corrected *= pixel_scale
         return corrected, memoryview(corrected.ravel())
     # Scaling a tiny slope first can underflow even when the final pixel
     # is normal. Apply the exact power of two to the counts in that case.
     with np.errstate(under="ignore"):
         weights = np.multiply(slope, pixel_scale, order="C")
-    tiny = np.abs(weights) < np.finfo(np.float64).tiny
+    magnitude = np.abs(weights)
+    tiny = magnitude < np.finfo(np.float64).tiny
     if tiny.any():
         np.copyto(weights, slope, where=tiny)
         np.multiply(corrected, pixel_scale, out=corrected, where=tiny)
@@ -417,6 +419,30 @@ def _camera_products(
     # cancel across planes.
     if not multiple and not corrected.min() < 0 < corrected.max():
         return corrected, None if width == -1 else memoryview(corrected.ravel())
+    if (
+        not multiple
+        and exact_difference
+        and magnitude.min() >= 2.0**-700
+        and magnitude.max() <= 2.0**700
+    ):
+        # Reuse the magnitude buffer for unscaled counts. With at most
+        # 24 significant bits, they multiply both parts of a 27+26 bit
+        # split exactly. The bounds keep products in [2^-901,2^828]
+        # in magnitude or zero, including the low part and binary32 subnormals.
+        counts = np.subtract(raw, background, out=magnitude)
+        with np.errstate(over="ignore", under="ignore"):
+            exact_counts = np.array_equal(counts, counts.astype(np.float32))
+        if exact_counts:
+            # The corrected frame is independent. Reuse the owned raw and
+            # weight arrays for the high and low products consumed by fsum.
+            high, low = raw, weights
+            np.bitwise_and(
+                weights.view(np.uint64), np.uint64(2**64 - 2**26), out=high.view(np.uint64)
+            )
+            low -= high
+            high *= counts
+            low *= counts
+            return corrected, chain(memoryview(high.ravel()), memoryview(low.ravel()))
     return corrected, _signed_camera_terms(
         raw, background, float(extra), weights, tiny, pixel_scale, width == -1
     )
