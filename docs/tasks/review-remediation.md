@@ -223,3 +223,42 @@ cases and retain the prior positive and negative controls.
   summation. The other signed cases keep the slower residual calculation.
   The same 95 focused cases passed again. This is a local synthetic timing
   comparison, with no throughput guarantee for whole acquisitions.
+
+### Additional sign and noise checks
+
+The Ubuntu 24.04.5 local container verified `e55a389` in all 13 phases,
+3,919 tests with 49 warnings. Receipt SHA-256
+`6eaadb42f8949e4af41f052cfe7c94ba2b95e8c1e356be6094862f2991c4b7a2`.
+The third bounded review accepted the unchanged tool and gate scope. The
+third scientific review confirmed the signed product split on 960
+independent frames and retained the existing test evidence. It also found
+three cases where the symmetry checks were incomplete. The prior pass
+belongs only to that snapshot.
+
+- Unequal sine weights can still cancel exactly across three rows. Additive
+  horizontal and vertical stripes can repeat on both axes and have no power
+  on the diagonals. A bead lattice's exact zero can persist through a
+  fractional shift or a nonzero sphere divisor at every frequency in the
+  sign bin. A spatially uniform offset affects only lateral zero frequency.
+- Numerical A appended 18 examples and a thirteenth blind B accepted
+  SHA-256 `7fb2562282ed96a073fae9f74b066b962fecaccd3cad313f6deca4920c0a63db`.
+  The two files now contain 113 cases. Twelve failed on the previous product
+  and 101 passed. The positive controls include oppositely signed changes to
+  individual detector counts and a ring whose aggregate cancellation must
+  disappear after applying unequal sphere responses. The tests tree at
+  `9dc695c` is `f545a10a4721da36f680a79b243dfb44deed2cc8`.
+- The separate CE07 observation concerns non-built-in rational values in
+  calibration mappings. Section 2 specifies built-in settings and explicitly
+  named NumPy values. This task leaves acceptance of other mapping types
+  unspecified. The direct CE03 limits have their own original-value checks.
+- Two continuing C assignments made the corrections. The shared cycle
+  reducer now applies to signed sine-window products as well as bead phases.
+  Additive planes have no mixed Fourier frequencies, with a check for exact
+  row and column differences before common scaling. Ambiguous bead signs
+  replay validated input planes without retaining another volume. The
+  represented center enters the phase period, and different sphere divisors
+  retain separate contributions. This supersedes the earlier integral-center
+  and uncompensated limits. The 113 focused cases passed. Cost can grow for
+  dense cancelling frames, multiple sine-window off exposures and large
+  groups of frequencies. Earlier edge and camera operations and the final
+  sum across different compensation weights still use finite precision.
