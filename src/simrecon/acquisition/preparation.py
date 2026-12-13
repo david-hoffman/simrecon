@@ -9,14 +9,17 @@ Only root-facade exports are supported public APIs.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from numbers import Real
+from itertools import chain
+from numbers import Integral, Real
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
 
 from ..models import SimreconError
+from ..optical_transfer import _reduce_root_cycles
 
 FloatArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
@@ -72,9 +75,31 @@ def _invalid(name: str, message: str) -> SimreconError:
     return SimreconError("preparation-domain", f"{name}: {message}")
 
 
+def _is_integer_scalar(value: Any) -> bool:
+    """Distinguish integer declarations from durations and flags."""
+    kind = type(value)
+    return issubclass(kind, Integral) and not issubclass(kind, (bool, np.bool_, np.timedelta64))
+
+
+def _is_real_scalar(value: Any) -> bool:
+    """Accept real numbers through binary64, including platform aliases."""
+    kind = type(value)
+    if not issubclass(kind, Real) or issubclass(kind, (bool, np.bool_, np.timedelta64)):
+        return False
+    if issubclass(kind, np.floating):
+        precision = np.finfo(kind)
+        binary64 = np.finfo(np.float64)
+        return (
+            precision.nmant <= binary64.nmant
+            and precision.maxexp <= binary64.maxexp
+            and precision.minexp >= binary64.minexp
+        )
+    return True
+
+
 def _integer(value: Any, name: str, *, positive: bool = True) -> int:
     """Resolve a source signed 32-bit integer scalar."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+    if not _is_integer_scalar(value):
         raise _invalid(name, "must be an integer scalar")
     result = int(value)
     if not -(2**31) <= result <= _INT_MAX or (positive and result <= 0):
@@ -84,7 +109,7 @@ def _integer(value: Any, name: str, *, positive: bool = True) -> int:
 
 def _real(value: Any, name: str, *, positive: bool = False) -> float:
     """Resolve a finite real scalar without accepting booleans or arrays."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+    if not _is_real_scalar(value):
         raise _invalid(name, "must be a finite real scalar")
     try:
         result = float(value)
@@ -95,10 +120,11 @@ def _real(value: Any, name: str, *, positive: bool = False) -> float:
     return result
 
 
-def _array_metadata(value: Any, name: str, shape: tuple[int, ...]) -> None:
+def _array_metadata(value: Any, name: str, shape: tuple[int, ...]) -> NDArray[Any]:
     """Check shape and standard real dtype before any array-sized operation."""
-    if not isinstance(value, np.ndarray):
+    if not issubclass(type(value), np.ndarray):
         raise _invalid(name, "must be a NumPy array")
+    value = np.asarray(value)
     if value.shape != shape:
         raise _invalid(name, f"shape must be {shape}")
     dtype = value.dtype
@@ -107,6 +133,7 @@ def _array_metadata(value: Any, name: str, shape: tuple[int, ...]) -> None:
         or (dtype.kind == "f" and dtype.itemsize in (2, 4, 8))
     ):
         raise _invalid(name, "dtype must be a standard real integer or float16/32/64")
+    return value
 
 
 def _finite(value: NDArray[Any], name: str) -> None:
@@ -117,7 +144,7 @@ def _finite(value: NDArray[Any], name: str) -> None:
 
 def _array(value: Any, name: str, shape: tuple[int, ...]) -> FloatArray:
     """Copy a validated real array to owned binary64 storage."""
-    _array_metadata(value, name, shape)
+    value = _array_metadata(value, name, shape)
     _finite(value, name)
     return np.array(value, dtype=np.float64, copy=True)
 
@@ -236,6 +263,13 @@ def build_phase_separation_matrices(
     return rows, noise
 
 
+def _sine_weights(length: int) -> FloatArray:
+    """Use the same argument for reflected pixels so opposite counts cancel."""
+    indices = np.arange(length)
+    half = np.sin(np.pi * (np.arange((length + 1) // 2) + 0.5) / length)
+    return half[np.minimum(indices, length - 1 - indices)]
+
+
 def apodize_frame_edges_inplace(frame: FloatArray, width: int) -> None:
     """Apodize one frame in place with the selected ordered edge operation.
 
@@ -259,8 +293,8 @@ def apodize_frame_edges_inplace(frame: FloatArray, width: int) -> None:
     """
     y, x = frame.shape
     if width == -1:
-        frame *= np.sin(np.pi * (np.arange(y) + 0.5) / y)[:, None]
-        frame *= np.sin(np.pi * (np.arange(x) + 0.5) / x)[None, :]
+        frame *= _sine_weights(y)[:, None]
+        frame *= _sine_weights(x)[None, :]
     elif width > 0:
         delta = (frame[-1, :] - frame[0, :]) / 2
         weights = 1 - np.sin(np.pi * (np.arange(width) + 0.5) / (2 * width))
@@ -273,6 +307,332 @@ def apodize_frame_edges_inplace(frame: FloatArray, width: int) -> None:
             adjustment = delta * weight
             frame[:, k] += adjustment
             frame[:, x - 1 - k] -= adjustment
+
+
+def _camera_scales(alpha: float) -> tuple[float, float]:
+    """Keep a power-of-two scale on the pixels until the sum is known."""
+    # Apply the binary exponent early so even large finite camera maps can
+    # be scaled before multiplication. Multiplying each pixel by the remaining
+    # significand separately would spoil cancellation in a zero frame sum.
+    fraction, exponent = math.frexp(alpha)
+    return math.ldexp(0.5, exponent), 2 * fraction
+
+
+def _subtract_offsets(raw: FloatArray, background: FloatArray, extra: float) -> FloatArray:
+    """Retain the low part of the first subtraction when applying an offset."""
+    difference = raw - background
+    if extra == 0:
+        return difference
+    # TwoSum on raw and -background. A later offset can cancel the entire
+    # rounded difference. Recover the two operands' combined residual.
+    part = difference - raw
+    residual = difference - part
+    np.subtract(raw, residual, out=residual)
+    part += background
+    residual -= part
+    difference -= extra
+    difference += residual
+    return difference
+
+
+def _dyadic(value: float) -> int:
+    """Express a binary64 camera operand in units of 2**-1074."""
+    numerator, denominator = float(value).as_integer_ratio()
+    return numerator * ((1 << 1074) // denominator)
+
+
+class _SineSum:
+    """Group exact camera products at the roots of the half-sample window."""
+
+    def __init__(self, shape: tuple[int, ...], pixel_scale: float):
+        self.period = 4 * math.lcm(*shape)
+        self.divisor = 4 * (1 << 2148) * int(1 / pixel_scale)
+        self.groups: dict[int, int] = {}
+
+    def add(self, raw: FloatArray, background: FloatArray, extra: float, slope: FloatArray) -> None:
+        """Accumulate one exposure before any subsequent sentinel changes."""
+        ny, nx = raw.shape
+        sx, sy = self.period // (4 * nx), self.period // (4 * ny)
+        offset = _dyadic(extra)
+        for y, row in enumerate(raw):
+            a = (2 * y + 1) * sy
+            for x, value in enumerate(row):
+                if not offset and value == background[y, x]:
+                    continue
+                counts = _dyadic(value) - _dyadic(background[y, x]) - offset
+                weight = counts * _dyadic(slope[y, x])
+                if not weight:
+                    continue
+                b = (2 * x + 1) * sx
+                # 4 sin(a) sin(b) = 2 cos(a-b) - 2 cos(a+b).
+                for turn, sign in ((a - b, 1), (b - a, 1), (a + b, -1), (-a - b, -1)):
+                    t = turn % self.period
+                    self.groups[t] = self.groups.get(t, 0) + sign * weight
+
+    def __iter__(self) -> Iterator[float]:
+        """Evaluate the real sum after removing complete cycles exactly."""
+        reduced = _reduce_root_cycles(self.groups, self.period)
+        for turn, weight in reduced.items():
+            angle = self.period // 4 - min(turn, self.period - turn)
+            yield (weight / self.divisor) * math.sin(2 * math.pi * angle / self.period)
+
+
+def _weighted_product(value: float, weight: float, window: float) -> Iterator[float]:
+    """Keep both parts of a camera product through any window multiplication."""
+    product = weight * value
+    residual = math.fma(weight, value, -product)
+    if window == 1:
+        yield product
+        yield residual
+    else:
+        for part in (product, residual):
+            weighted = window * part
+            yield weighted
+            yield math.fma(window, part, -weighted)
+
+
+def _signed_camera_terms(
+    raw: FloatArray,
+    background: FloatArray,
+    extra: float,
+    weights: FloatArray,
+    tiny: NDArray[np.bool_],
+    pixel_scale: float,
+    sine: bool,
+) -> Iterator[float]:
+    """Stream products and their low parts without storing residual planes."""
+    ny, nx = raw.shape
+    wy, wx = (_sine_weights(ny).tolist(), _sine_weights(nx).tolist()) if sine else ([], [])
+    inputs = zip(
+        memoryview(raw.ravel()),
+        background.flat,
+        memoryview(weights.ravel()),
+        tiny.flat,
+        strict=True,
+    )
+    for index, (x, b, w, scale_counts) in enumerate(inputs):
+        scale = pixel_scale if scale_counts else 1.0
+        window = wy[index // nx] * wx[index % nx] if sine else 1.0
+        for offset in (float(b), extra):
+            if offset:
+                difference = x - offset
+                residual = math.fsum((x, -offset, -difference))
+                if residual:
+                    yield from _weighted_product(scale * residual, w, window)
+                x = difference
+        yield from _weighted_product(scale * x, w, window)
+
+
+def _camera_products(
+    raw: FloatArray,
+    background: FloatArray,
+    extra: float,
+    slope: FloatArray,
+    pixel_scale: float,
+    width: int,
+    *,
+    multiple: bool = False,
+    sine_sum: _SineSum | None = None,
+) -> tuple[FloatArray, Iterable[float] | None]:
+    """Correct an owned raw plane and retain the terms of its signed sum."""
+    corrected = _subtract_offsets(raw, background, extra)
+    # With unit slopes and a single exact subtraction only the common
+    # power-of-two scale remains. Both reverse checks make the TwoSum
+    # residual identically zero, even for a signed frame.
+    exact_difference = (
+        width != -1
+        and extra == 0
+        and np.array_equal(raw - corrected, background)
+        and np.array_equal(corrected + background, raw)
+    )
+    if exact_difference and np.all(slope == 1):
+        corrected *= pixel_scale
+        return corrected, memoryview(corrected.ravel())
+    # Scaling a tiny slope first can underflow even when the final pixel
+    # is normal. Apply the exact power of two to the counts in that case.
+    with np.errstate(under="ignore"):
+        weights = np.multiply(slope, pixel_scale, order="C")
+    magnitude = np.abs(weights)
+    tiny = magnitude < np.finfo(np.float64).tiny
+    if tiny.any():
+        np.copyto(weights, slope, where=tiny)
+        np.multiply(corrected, pixel_scale, out=corrected, where=tiny)
+    corrected *= weights
+    _finite(corrected, "camera correction")
+    # A single one-sign plane cannot cancel. Multiple off exposures can
+    # cancel across planes.
+    if not multiple and not corrected.min() < 0 < corrected.max():
+        return corrected, None if width == -1 else memoryview(corrected.ravel())
+    if width == -1:
+        if sine_sum is None:
+            # Screen for cancellation using the ordinary summation error
+            # scale. Only the exact root reduction can establish a null.
+            np.copyto(magnitude, corrected)
+            apodize_frame_edges_inplace(magnitude, width)
+            peak = max(abs(corrected.min()), abs(corrected.max()))
+            if abs(magnitude.sum()) <= np.finfo(float).eps * raw.size**2 * peak:
+                sine_sum = _SineSum(raw.shape, pixel_scale)
+        if sine_sum is not None:
+            sine_sum.add(raw, background, extra, slope)
+            return corrected, sine_sum
+    if (
+        not multiple
+        and exact_difference
+        and magnitude.min() >= 2.0**-700
+        and magnitude.max() <= 2.0**700
+    ):
+        # Reuse the magnitude buffer for unscaled counts. With at most
+        # 24 significant bits, they multiply both parts of a 27+26 bit
+        # split exactly. The bounds keep products in [2^-901,2^828]
+        # in magnitude or zero, including the low part and binary32 subnormals.
+        counts = np.subtract(raw, background, out=magnitude)
+        with np.errstate(over="ignore", under="ignore"):
+            exact_counts = np.array_equal(counts, counts.astype(np.float32))
+        if exact_counts:
+            # The corrected frame is independent. Reuse the owned raw and
+            # weight arrays for the high and low products consumed by fsum.
+            high, low = raw, weights
+            np.bitwise_and(
+                weights.view(np.uint64), np.uint64(2**64 - 2**26), out=high.view(np.uint64)
+            )
+            low -= high
+            high *= counts
+            low *= counts
+            return corrected, chain(memoryview(high.ravel()), memoryview(low.ravel()))
+    return corrected, _signed_camera_terms(
+        raw, background, float(extra), weights, tiny, pixel_scale, width == -1
+    )
+
+
+def _finish_camera_frame(
+    frame: FloatArray, width: int, scale: float, terms: Iterable[float] | None
+) -> float:
+    """Complete scaling and edges in place and return the resulting sum."""
+    # Every additive edge update is paired with its exact opposite, even
+    # across overlapping strips. The signed sine terms already contain the
+    # window, distributed over off exposures by linearity.
+    total = None if terms is None else math.fsum(terms) * scale
+    frame *= scale
+    apodize_frame_edges_inplace(frame, width)
+    return math.fsum(memoryview(frame.ravel())) if total is None else total
+
+
+def _additive_plane(plane: FloatArray) -> bool | None:
+    """Certify a sum of a row and column, leaving rounding ties unresolved."""
+    # An identical row difference alone is insufficient: a large first
+    # column can hide a small mixed signal in the rounded subtraction.
+    # Both reverse checks certify a zero TwoSum residual at every pixel.
+    with np.errstate(over="ignore", invalid="ignore"):
+        pattern = plane[0] - plane[0, 0]
+        if not np.array_equal(plane[-1] - plane[-1, 0], pattern):
+            return False
+        base = plane[:, :1]
+        if not np.all(plane - base == pattern):
+            return False
+        if np.all(plane - pattern == base) and np.all(base + pattern == plane):
+            return True
+    return None
+
+
+def _additive_camera(
+    raw: FloatArray, background: FloatArray, extra: float, slope: FloatArray, width: int
+) -> bool:
+    """Check mixed differences of the actual corrected plane before rounding."""
+    if width == -1:
+        return False
+    ny, nx = raw.shape
+    if ny == 1:
+        return True
+    if np.all(slope == slope[0, 0]):
+        if slope[0, 0] == 0:
+            return True
+        # A common slope and additive backgrounds preserve the answer
+        # for the raw counts. Unequal rounded differences disprove it.
+        state = _additive_plane(raw)
+        if state is not None and (
+            np.all(background == background[0, 0]) or _additive_plane(background)
+        ):
+            return state
+
+    # Even nonuniform maps can yield an additive image. The common alpha
+    # cancels, so compare exact products in units of 2**-2148.
+    offset = _dyadic(extra)
+
+    def corrected(y: int, x: int) -> int:
+        counts = _dyadic(raw[y, x]) - _dyadic(background[y, x]) - offset
+        return counts * _dyadic(slope[y, x])
+
+    origin = corrected(0, 0)
+    # Reject ordinary textured frames before visiting a whole row.
+    for y, x in ((ny - 1, nx - 1), (ny // 2, nx // 2)):
+        if corrected(y, x) - corrected(y, 0) != corrected(0, x) - origin:
+            return False
+    for y in range(1, ny):
+        first = corrected(y, 0)
+        for x in range(1, nx):
+            if corrected(y, x) - first != corrected(0, x) - origin:
+                return False
+    return True
+
+
+def _repeat_count(lines: FloatArray) -> int:
+    """Find the number of identical blocks by removing prime factors of the length."""
+    period = remaining = len(lines)
+    divisor = 2
+    while remaining > 1:
+        if divisor * divisor > remaining:
+            divisor = remaining
+        if remaining % divisor:
+            divisor += 1
+            continue
+        remaining //= divisor
+        shorter = period // divisor
+        if lines[0, 0] == lines[shorter, 0] and np.array_equal(
+            lines[: period - shorter], lines[shorter:period]
+        ):
+            period = shorter
+    return len(lines) // period
+
+
+def _lateral_transform(
+    frames: FloatArray,
+    dc: FloatArray | float | None = None,
+    additive: NDArray[np.bool_] | None = None,
+) -> ComplexArray:
+    """Transform each plane, preserving known sums and exact periodic zeros."""
+    spectrum = np.fft.rfft2(frames, axes=(-2, -1))
+    _finite(spectrum, "lateral transform")
+    # Additive edges and equalization preserve f(y,x)=u(y)+v(x). Its
+    # transform has no coefficient with both frequency indices nonzero.
+    if additive is not None:
+        spectrum[additive, 1:, 1:] = 0
+    # R identical blocks give a geometric sum of R roots of unity. Only
+    # bins divisible by R survive, regardless of their amplitude.
+    for index in np.ndindex(frames.shape[:-2]):
+        plane, transformed = frames[index], spectrum[index]
+        for lines, bins in ((plane, transformed), (plane.T, transformed.T)):
+            repeats = _repeat_count(lines)
+            if repeats > 1:
+                bins[np.arange(len(bins)) % repeats != 0] = 0
+    if dc is not None:
+        spectrum[..., 0, 0] = dc
+    return spectrum
+
+
+def _separate_into(
+    result: ComplexArray, spectrum: ComplexArray, rows: FloatArray, *, uniform: bool
+) -> None:
+    """Consume the phase spectra, leaving the stored raw x endpoint unseparated."""
+    result[..., -1] = spectrum[: len(rows), ..., -1]
+    raw, separated = spectrum[..., :-1], result[..., :-1]
+    if uniform and len(rows) > 1:
+        separated[0] = raw.sum(axis=0)
+        # Each side row sums the nontrivial roots of unity to zero. Subtract
+        # the common first exposure before multiplying by rounded trig values.
+        raw[1:] -= raw[0]
+        np.einsum("qp,p...->q...", rows[1:, 1:], raw[1:], out=separated[1:])
+    else:
+        np.einsum("qp,p...->q...", rows, raw, out=separated)
 
 
 def prepare_bands(
@@ -347,7 +707,10 @@ def prepare_bands(
     docs/architecture/reconstruction-walkthrough.md#axes-units-and-fourier-conventions
     No estimation, resampling or reconstruction is performed.
     """
-    if not isinstance(images, np.ndarray) or images.ndim != 6:
+    if not issubclass(type(images), np.ndarray):
+        raise _invalid("images", "must be a NumPy array")
+    images = np.asarray(images)
+    if images.ndim != 6:
         raise _invalid("images", "must be a six-dimensional NumPy array")
     shape = images.shape
     t_count, directions, phases, z_count, y, x = shape
@@ -372,13 +735,13 @@ def prepare_bands(
         ("equalize_z", equalize_z),
         ("equalize_time", equalize_time),
     ):
-        if not isinstance(flag, (bool, np.bool_)):
+        if not issubclass(type(flag), (bool, np.bool_)):
             raise _invalid(name, "must be a boolean")
     _array_metadata(images, "images", shape)
     _raw_samples(images)
     camera_background = (
         _array(background, "background", (y, x))
-        if isinstance(background, np.ndarray)
+        if issubclass(type(background), np.ndarray)
         else np.full((y, x), _real(background, "background"), dtype=np.float64)
     )
     slope = (
@@ -400,17 +763,21 @@ def prepare_bands(
     alpha = 1 / (x * y * z_count * lateral**2 * axial * directions)
     if not math.isfinite(alpha) or alpha <= 0:
         raise _invalid("input scale", "zero or nonfinite numerical alpha")
+    pixel_scale, sum_scale = _camera_scales(alpha)
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             rows, noise = build_phase_separation_matrices(angles, orders, supplied)
             frames = np.empty(shape, dtype=np.float64)
             sums = np.empty(shape[:4], dtype=np.float64)
+            additive = np.empty(shape[:4], dtype=np.bool_)
             events: list[tuple[int, int, int, int]] = []
             for t in range(t_count):
                 for d in range(directions):
                     for z in range(z_count):
                         for p in range(phases):
-                            raw = np.array(images[t, d, p, z], dtype=np.float64, copy=True)
+                            raw = np.array(
+                                images[t, d, p, z], dtype=np.float64, copy=True, order="C"
+                            )
                             # The corner sentinel changes owned camera maps for
                             # every later load in t,d,z,p order, not just this frame.
                             if raw[-1, -1] == -1:
@@ -418,11 +785,15 @@ def prepare_bands(
                                 camera_background[-1, -1] = camera_background[-1, -2]
                                 slope[-1, -1] = 1
                                 events.append((t, d, z, p))
-                            frame = alpha * slope * (raw - camera_background - extra[t, d, p, z])
-                            _finite(frame, "camera correction")
-                            apodize_frame_edges_inplace(frame, width)
+                            additive[t, d, p, z] = _additive_camera(
+                                raw, camera_background, extra[t, d, p, z], slope, width
+                            )
+                            frame, terms = _camera_products(
+                                raw, camera_background, extra[t, d, p, z], slope, pixel_scale, width
+                            )
+                            sums[t, d, p, z] = _finish_camera_frame(frame, width, sum_scale, terms)
+                            del terms
                             _finite(frame, "edge operation")
-                            sums[t, d, p, z] = frame.sum()
                             frames[t, d, p, z] = frame
             _finite(sums, "frame sums")
             gains = np.ones(shape[:4], dtype=np.float64)
@@ -441,12 +812,12 @@ def prepare_bands(
             )
             for t in range(t_count):
                 for d in range(directions):
-                    lateral_fft = np.fft.rfft2(frames[t, d], axes=(-2, -1))
-                    _finite(lateral_fft, "lateral transform")
+                    dc = sums[t, d]
+                    if equalize:
+                        dc = sums[0 if equalize_time else t, 0, 0, : 1 if equalize_z else z_count]
+                    lateral_fft = _lateral_transform(frames[t, d], dc, additive[t, d])
                     separated = np.empty((slots, z_count, y, x // 2 + 1), dtype=np.complex128)
-                    separated[..., :-1] = np.einsum("qp,pzyx->qzyx", rows[d], lateral_fft[..., :-1])
-                    # The stored x Nyquist pair retains raw phase-slot identity.
-                    separated[..., -1] = lateral_fft[:slots, ..., -1]
+                    _separate_into(separated, lateral_fft, rows[d], uniform=not supplied)
                     _finite(separated, "phase separation transform")
                     axial_fft = np.fft.fft(separated, axis=1)
                     _finite(axial_fft, "axial transform")

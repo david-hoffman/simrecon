@@ -15,13 +15,20 @@ accepted test checkpoint or **none**, named ownership, pending role, required
 gates, model/effort and actual supported launch controls. A moving branch name is
 not a checkpoint. Do not assign a commit identity to unsaved bytes.
 
-Preserve authorized uncommitted work before retirement. For example, write
-`git diff --binary HEAD` to a selected private file and copy specifically named
-untracked task files separately; retain file hashes and the original base commit.
-A patch alone does not preserve untracked files. A local commit is another option
-only within existing authority. Inspect the saved inventory and prove its files
-are readable before retiring anything. Never reset/clean a worktree to make its
-record look clean. Uncertain files and original history remain preserved.
+Preserve both layers of authorized uncommitted work. A file can match HEAD on
+disk while the index holds a different staged version. From the repository
+root, save the output of `git diff --cached --binary HEAD` as `staged.patch`
+and `git diff --binary` as `unstaged.patch` in a private directory outside the
+checkout. Copy specifically named untracked task files separately. Record the
+base commit and hashes for all saved files, including empty patches.
+
+Prove recovery in a separate clean checkout at that commit before retiring
+anything. Apply each nonempty patch in order, first
+`git apply --index /path/to/staged.patch`, then
+`git apply /path/to/unstaged.patch`. Restore the named untracked files.
+Regenerate both diffs and compare their hashes, file inventory and status
+with the originals. Keep the original workspace if either layer or any file
+cannot be verified. Never reset or clean it to make the record look clean.
 
 For every required evidence item, fill these fields in the existing handoff:
 

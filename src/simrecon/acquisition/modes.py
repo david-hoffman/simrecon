@@ -8,7 +8,9 @@ Helper names are implementation details; root-facade exports stay unchanged.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any, cast
 
 import numpy as np
@@ -28,6 +30,7 @@ from .layout import (
     ModeEvent,
     _capture_policy,
     _finish_owned,
+    _optics_value,
     append,
     array_metadata,
     event,
@@ -45,7 +48,16 @@ from .layout import (
     signed,
     zoom,
 )
-from .preparation import apodize_frame_edges_inplace, build_phase_separation_matrices
+from .preparation import (
+    _additive_camera,
+    _camera_products,
+    _camera_scales,
+    _finish_camera_frame,
+    _lateral_transform,
+    _separate_into,
+    _SineSum,
+    build_phase_separation_matrices,
+)
 
 
 @dataclass(frozen=True)
@@ -234,9 +246,10 @@ def _optics(
     index = None if immersion is None else scalar(immersion, "immersion_index", positive=True)
     if wave is not None and wave > 32767:
         raise AcquisitionModeError("wavelength_nm exceeds signed short range")
-    if index is not None and not 1 <= index <= 2:
+    aperture_limit = 2 if immersion is None else _optics_value(immersion)
+    if not 1 <= aperture_limit <= 2:
         raise AcquisitionModeError("immersion_index must lie in [1,2]")
-    if aperture is not None and aperture > min(2, 2 if index is None else index):
+    if na is not None and not 0 < _optics_value(na) <= aperture_limit:
         raise AcquisitionModeError("numerical_aperture exceeds physical domain")
     return wave, aperture, index
 
@@ -360,26 +373,84 @@ class CameraCorrectionState:
     """
 
     def __init__(self, background: Array, slope: Array, alpha: float):
-        self.background, self.slope, self.alpha = background, slope, alpha
+        self.background, self.slope = background, slope
+        self.pixel_scale, self.sum_scale = _camera_scales(alpha)
         self.extra = 0.0
         self.sentinels: list[tuple[int, int, int, int, int]] = []
 
-    def load(self, raw: Array, indices: tuple[int, int, int, int, int]) -> Array:
-        """Return an owned float64 (Y,X) corrected frame; raw stays unchanged.
+    def load(
+        self,
+        raw: Array,
+        indices: tuple[int, int, int, int, int],
+        width: int,
+        *,
+        multiple: bool = False,
+        sine_sum: _SineSum | None = None,
+    ) -> tuple[Array, Iterable[float] | None, bool]:
+        """Return a corrected (Y,X) frame and its sum terms; raw stays unchanged.
 
         Exact -1 at the raw bottom-right copies its left neighbor and changes
         the stored corner background/slope for all later loads. Correction is
-        alpha*slope*(raw-background-extra), before edge treatment or sums.
+        alpha*slope*(raw-background-extra), with the common significand of
+        alpha deferred until the on frame or summed off frame is complete.
         """
-        frame = np.array(raw, dtype=np.float64, copy=True)
+        frame = np.array(raw, dtype=np.float64, copy=True, order="C")
         if frame[-1, -1] == -1:
             frame[-1, -1] = frame[-1, -2]
             self.background[-1, -1] = self.background[-1, -2]
             self.slope[-1, -1] = 1
             append(self.sentinels, indices)
-        frame = self.alpha * self.slope * (frame - self.background - self.extra)
-        finite(frame, "camera correction")
-        return frame
+        additive = _additive_camera(frame, self.background, self.extra, self.slope, width)
+        corrected, terms = _camera_products(
+            frame,
+            self.background,
+            self.extra,
+            self.slope,
+            self.pixel_scale,
+            width,
+            multiple=multiple,
+            sine_sum=sine_sum,
+        )
+        return corrected, terms, additive
+
+    def _load_off(
+        self, target: Array, exposures: Array, indices: tuple[int, int, int, int], width: int
+    ) -> tuple[float, bool]:
+        """Sum the off exposures into a zeroed frame before applying edges."""
+        if len(exposures) == 1:
+            target[:], single, additive = self.load(exposures[0], (*indices, 0), width)
+            return _finish_camera_frame(target, width, self.sum_scale, single), additive
+        if width == -1:
+            # The off exposures may cancel one another even if each one
+            # alone has one sign. Avoid storing root groups if the full
+            # corrected range proves otherwise. Sentinel repair only copies
+            # existing counts/backgrounds and sets the corner slope to one.
+            low = math.fsum((exposures.min(), -self.background.max(), -self.extra))
+            high = math.fsum((exposures.max(), -self.background.min(), -self.extra))
+            can_cancel = bool(low < 0 < high or self.slope.min() < 0)
+            sine_sum = _SineSum(target.shape, self.pixel_scale) if can_cancel else None
+            for e, exposure in enumerate(exposures):
+                corrected, _, _ = self.load(
+                    exposure, (*indices, e), width, multiple=can_cancel, sine_sum=sine_sum
+                )
+                target += corrected
+            return _finish_camera_frame(target, width, self.sum_scale, sine_sum), False
+
+        additive = True
+
+        def add(e: int) -> Iterable[float]:
+            nonlocal additive
+            corrected, terms, plane_additive = self.load(
+                exposures[e], (*indices, e), width, multiple=True
+            )
+            additive = additive and plane_additive
+            assert terms is not None
+            target[...] += corrected
+            return terms
+
+        terms = chain.from_iterable(add(e) for e in range(len(exposures)))
+        total = _finish_camera_frame(target, width, self.sum_scale, terms)
+        return total, additive
 
 
 def equalize_frame_sums_inplace(
@@ -393,31 +464,35 @@ def equalize_frame_sums_inplace(
     enabled: bool,
     share_z: bool,
     share_time: bool,
-) -> None:
-    """Record frame sums and apply the selected anchor gains in place.
+) -> Array | float:
+    """Apply the selected anchor gains in place and return the resulting DC.
 
     Parameters
     ----------
     frames : numpy.ndarray
         Writable float64 (P,Y,X) frames after camera/edge treatment.
     sums, gains : numpy.ndarray
-        Writable float64 (T,D,P,Z) histories; the caller initializes gains to
-        one and fills the direction0/phase0 anchor before dependent frames.
+        Float64 (T,D,P,Z) histories; the caller initializes gains to one
+        and records sums through this section before applying gains.
     t, d, z : int
         Actual traversal indices at which sums and gains are written.
     enabled, share_z, share_time : bool
         Enable division and choose anchor z=0 and/or t=0 instead of current z/t.
 
+    Returns
+    -------
+    numpy.ndarray or float
+        Plane sums after equalization, equal to the anchor when enabled.
+
     Notes
     -----
-    Returns None. Sums are recorded before gain application. The anchor always
+    Sums are recorded before gain application. The anchor always
     uses direction0/phase0. Signed nonzero divisors are accepted; disabled
     equalization permits zero sums. The caller enables off equalization only
     for N>1 and keeps off anchor history independent of on history.
     """
-    values = frames.sum(axis=(-2, -1))
+    values = sums[t, d, :, z]
     finite(values, "frame sums")
-    sums[t, d, :, z] = values
     if enabled:
         if (values == 0).any():
             raise AcquisitionModeError("equalization frame sums contain zero divisor")
@@ -425,6 +500,8 @@ def equalize_frame_sums_inplace(
         gains[t, d, :, z] = anchor / values
         frames *= gains[t, d, :, z, None, None]
         finite(frames, "equalization result")
+        return float(anchor)
+    return values
 
 
 def prepare_acquisition_bands(
@@ -835,18 +912,25 @@ def _prepare_acquisition_bands(
                 for z in range(nz):
                     on = np.empty((phases, ny, nx))
                     off = None if not n else np.zeros((phases, ny, nx))
+                    on_additive = np.empty(phases, dtype=np.bool_)
+                    off_additive = np.empty(phases, dtype=np.bool_)
                     for p in range(phases):
                         if off is not None:
-                            assert off_exposures is not None
-                            for e in range(n):
-                                off[p] += camera.load(off_exposures[t, d, p, z, e], (t, d, z, p, e))
-                            apodize_frame_edges_inplace(off[p], width)
+                            assert off_exposures is not None and off_sums is not None
+                            off_sums[t, d, p, z], off_additive[p] = camera._load_off(
+                                off[p], off_exposures[t, d, p, z], (t, d, z, p), width
+                            )
                         # Off loads above use the previous on offset. Updating it
                         # here preserves carry across phase/z/direction/time.
                         camera.extra = 0.0 if extras is None else float(extras[t, d, p, z])
-                        on[p] = camera.load(images[t, d, p, z], (t, d, z, p, n))
-                        apodize_frame_edges_inplace(on[p], width)
-                    equalize_frame_sums_inplace(
+                        on[p], terms, on_additive[p] = camera.load(
+                            images[t, d, p, z], (t, d, z, p, n), width
+                        )
+                        sums[t, d, p, z] = _finish_camera_frame(
+                            on[p], width, camera.sum_scale, terms
+                        )
+                        del terms
+                    on_dc = equalize_frame_sums_inplace(
                         on,
                         sums,
                         gains,
@@ -857,9 +941,10 @@ def _prepare_acquisition_bands(
                         share_z=equalize_z,
                         share_time=equalize_time,
                     )
+                    off_dc = None
                     if off is not None:
                         assert off_sums is not None and off_gains is not None
-                        equalize_frame_sums_inplace(
+                        off_dc = equalize_frame_sums_inplace(
                             off,
                             off_sums,
                             off_gains,
@@ -870,13 +955,13 @@ def _prepare_acquisition_bands(
                             share_z=equalize_z,
                             share_time=equalize_time,
                         )
-                    on_fft = np.fft.rfft2(on, axes=(-2, -1))
+                    on_fft = _lateral_transform(on, on_dc, on_additive)
                     del on
-                    off_fft = None if off is None else np.fft.rfft2(off, axes=(-2, -1))
+                    off_fft = None
+                    if off is not None:
+                        assert off_dc is not None
+                        off_fft = _lateral_transform(off, off_dc, off_additive)
                     del off
-                    finite(on_fft, "on lateral transform")
-                    if off_fft is not None:
-                        finite(off_fft, "off lateral transform")
                     if drift_within and two_d:
                         assert off_fft is not None and na is not None and wave is not None
                         ref = (on_fft[0] + off_fft[0])[None]
@@ -977,14 +1062,10 @@ def _prepare_acquisition_bands(
                         separation_matrix=row,
                         noise_variance_factors=variance_row,
                     )
-                    quadratures[t, d, :, z, :, :-1] = np.einsum(
-                        "qp,pyx->qyx", row, on_fft[..., :-1]
-                    )
-                    # Retain corrected raw phase identity at x Nyquist.
-                    quadratures[t, d, :, z, :, -1] = on_fft[:slots, :, -1]
+                    uniform = selected_policy == "uniform"
+                    _separate_into(quadratures[t, d, :, z], on_fft, row, uniform=uniform)
                     if off_q is not None and off_fft is not None:
-                        off_q[t, d, :, z, :, :-1] = np.einsum("qp,pyx->qyx", row, off_fft[..., :-1])
-                        off_q[t, d, :, z, :, -1] = off_fft[:slots, :, -1]
+                        _separate_into(off_q[t, d, :, z], off_fft, row, uniform=uniform)
                         if combine:
                             combine_off_orders_inplace(
                                 quadratures[t, d],

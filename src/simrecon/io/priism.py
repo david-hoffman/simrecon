@@ -4,10 +4,30 @@ import hashlib
 import math
 import struct
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 
 from ..models import DatasetInfo, SimreconError
+
+
+def read_bytes(handle: BinaryIO, size: int) -> bytes:
+    """Read up to size bytes, retrying short unbuffered reads until EOF."""
+    data = bytearray()
+    while len(data) < size:
+        chunk = handle.read(size - len(data))
+        if not chunk:
+            break
+        if len(chunk) == size:
+            return chunk
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _read_header(source: Path) -> bytes:
+    # Buffered read-ahead can fetch the extension or pixels during inspection.
+    with source.open("rb", buffering=0) as handle:
+        return read_bytes(handle, 1024)
 
 
 def inspect(source: str | Path) -> DatasetInfo:
@@ -46,8 +66,7 @@ def inspect(source: str | Path) -> DatasetInfo:
     """
     source = Path(source)
     stat = source.stat()
-    with source.open("rb") as handle:
-        header = handle.read(1024)
+    header = _read_header(source)
     if len(header) != 1024:
         raise SimreconError("invalid_header", "The source needs a complete 1024-byte header")
     if struct.unpack_from("<h", header, 96)[0] == -16224:
@@ -118,8 +137,7 @@ def check_source(info: DatasetInfo) -> None:
     same-timestamp concurrent payload edits can remain undetected.
     """
     stat = info.source.stat()
-    with info.source.open("rb") as handle:
-        digest = hashlib.sha256(handle.read(1024)).hexdigest()
+    digest = hashlib.sha256(_read_header(info.source)).hexdigest()
     if (stat.st_size, stat.st_mtime_ns, digest) != (
         info.source_size,
         info.source_mtime_ns,

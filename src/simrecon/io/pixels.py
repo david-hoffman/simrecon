@@ -6,7 +6,7 @@ import numpy as np
 
 from ..models import DataBlock, DatasetInfo, SimreconError
 from .metadata import coordinate, resolved, source_index
-from .priism import check_source
+from .priism import check_source, read_bytes
 
 
 def load_block(handle: BinaryIO, info: DatasetInfo, start: int, stop: int) -> DataBlock:
@@ -19,7 +19,7 @@ def load_block(handle: BinaryIO, info: DatasetInfo, start: int, stop: int) -> Da
     source_dtype = np.dtype(f"{source_order}u{data.dtype.itemsize}")
     for plane, coord in zip(data, coordinates, strict=True):
         handle.seek(1024 + info.extended_header_bytes + source_index(info, coord) * plane_bytes)
-        raw = handle.read(plane_bytes)
+        raw = read_bytes(handle, plane_bytes)
         if len(raw) != plane_bytes:
             raise SimreconError("source_changed", "Source payload shortened during reading")
         # Convert unsigned words, so float32 NaN payloads never enter float arithmetic.
@@ -71,5 +71,5 @@ def read(info: DatasetInfo, *, plane_start: int, plane_stop: int) -> DataBlock:
     ):
         raise SimreconError("invalid_selection", "Select a nonempty interval within stored planes")
     check_source(info)
-    with info.source.open("rb") as handle:
+    with info.source.open("rb", buffering=0) as handle:
         return load_block(handle, info, plane_start, plane_stop)

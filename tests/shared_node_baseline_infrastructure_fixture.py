@@ -82,9 +82,11 @@ def reader_layout(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
 
 def java_environment(*, path_selection: bool = False) -> dict[str, str]:
     env = os.environ.copy()
-    selected = env.get("SIMRECON_JAVA")
-    assert selected and Path(selected).is_file(), "incomplete real Java capability"
+    selected = shutil.which(env.get("SIMRECON_JAVA", "java"))
+    assert selected is not None, "incomplete real Java capability"
     if path_selection:
-        env.pop("SIMRECON_JAVA")
+        env.pop("SIMRECON_JAVA", None)
         env["PATH"] = str(Path(selected).parent) + os.pathsep + env.get("PATH", "")
+    else:
+        env["SIMRECON_JAVA"] = str(Path(selected).absolute())
     return env

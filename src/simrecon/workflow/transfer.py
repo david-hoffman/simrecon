@@ -231,7 +231,7 @@ def _decoded_inputs(value: Any, mode: str, orders: int) -> _TransferInputs:
     for count in (s, v, u, v * u):
         _signed(count, "decoded section extent")
     _extent(array.shape, 16, "transfer")
-    if mode == "2d" and dkz != 1:
+    if mode == "2d" and declaration["dkz_cyc_um"] != 1:
         raise_workflow_error("config", "decoded 2d requires dkz exactly 1", "transfer")
     if mode == "2d" and layout == "radial" and v != 1:
         raise_workflow_error(
@@ -263,7 +263,7 @@ def _decoded_inputs(value: Any, mode: str, orders: int) -> _TransferInputs:
     # validation scratch, exact-representation conversion, indexing and hashing.
     _array(array, "transfer.samples", array.shape, code="input", complex_ok=True)
     try:
-        _values(array, "transfer.samples", exact=True, complex_ok=True, wide_bound=True)
+        _values(array, "transfer.samples", exact=True, complex_ok=True)
     except OtfError as error:
         raise WorkflowError("workflow_input", str(error), stage="transfer") from error
     binding = tuple(

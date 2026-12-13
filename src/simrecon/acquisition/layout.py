@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from numbers import Integral, Real
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 
 from ..models import SimreconError
 from ..optical_transfer import _REFERENCE as _OTF_REFERENCE
-from .preparation import _array_metadata, _raw_samples
+from .preparation import _array_metadata, _is_integer_scalar, _is_real_scalar, _raw_samples
 
 # Private, context-local diagnostic policy. Public stage signatures and their
 # default full capture remain unchanged; only the summary composition sets it.
@@ -85,7 +85,7 @@ def signed(value: int, name: str) -> int:
 
 def integer(value: Any, name: str, *, minimum: int = 1) -> int:
     """Resolve a nonboolean source integer declaration."""
-    if issubclass(type(value), (bool, np.bool_)) or not issubclass(type(value), Integral):
+    if not _is_integer_scalar(value):
         raise AcquisitionModeError(f"{name} must be an integer")
     result = signed(int(value), name)
     if result < minimum:
@@ -94,11 +94,11 @@ def integer(value: Any, name: str, *, minimum: int = 1) -> int:
 
 
 def scalar(value: Any, name: str, *, positive: bool = False) -> float:
-    """Resolve a finite source-float mathematical scalar without narrowing."""
-    if issubclass(type(value), (bool, np.bool_)) or not issubclass(type(value), Real):
+    """Resolve a binary64 mathematical scalar within source-float magnitude."""
+    if not _is_real_scalar(value):
         raise AcquisitionModeError(f"{name} must be a finite real scalar")
     if issubclass(type(value), np.generic):
-        value = value.item()
+        value = np.generic.item(value)
     magnitude: Any = abs(value)
     if magnitude > F32_MAX:
         raise AcquisitionModeError(f"{name} exceeds float32 magnitude")
@@ -108,6 +108,16 @@ def scalar(value: Any, name: str, *, positive: bool = False) -> float:
     if abs(result) > F32_MAX:
         raise AcquisitionModeError(f"{name} exceeds float32 magnitude")
     return result
+
+
+def _optics_value(value: Any) -> Any:
+    """Make a validated optical declaration comparable at its original precision."""
+    if issubclass(type(value), np.generic):
+        value = np.generic.item(value)
+        # longdouble can survive item() and cannot order directly with Fraction.
+        if isinstance(value, np.floating):
+            return Fraction(*value.as_integer_ratio())
+    return value
 
 
 def finite(value: Any, name: str) -> None:
@@ -319,13 +329,16 @@ def raw_off(off: Any, shape: tuple[int, ...]) -> tuple[Array | None, int]:
 def zoom(value: Any, y: int, x: int) -> float:
     """Resolve safe source-float enlargement with exact integral output extents."""
     result = scalar(value, "lateral_zoom", positive=True)
-    if result < 1 or float(np.float32(result)) != result:
+    # A rational declaration may already have rounded when resolved to binary64.
+    original = np.generic.item(value) if issubclass(type(value), np.generic) else value
+    if result < 1 or float(np.float32(result)) != original:
         raise AcquisitionModeError("lateral_zoom requires L>=1 and exact float32 representation")
+    numerator, denominator = result.as_integer_ratio()
     for n in (x, y):
-        target = result * n
-        if not math.isfinite(target) or not target.is_integer():
+        target, remainder = divmod(numerator * n, denominator)
+        if remainder:
             raise AcquisitionModeError("lateral_zoom must give exactly integral output extents")
-        signed(int(target), "zoom output extent")
+        signed(target, "zoom output extent")
     return result
 
 

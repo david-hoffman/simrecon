@@ -164,9 +164,11 @@ def fake_java(tmp_path: Path, monkeypatch) -> Path:
     executable.write_text(
         f"#!{sys.executable}\n"
         "import os, sys\n"
+        "print('Picked up JAVA_TOOL_OPTIONS: -Dexample=PRIVATE_OPTION', file=sys.stderr)\n"
         "if '-version' in sys.argv:\n"
         "    version = os.environ.get('TEST_JAVA_VERSION', '21.0.7')\n"
         "    print('java.version = ' + version, file=sys.stderr)\n"
+        "    print('unrelated.setting = PRIVATE_PROPERTY', file=sys.stderr)\n"
         "    print('java.vendor = Controlled vendor', file=sys.stderr)\n"
         "    print('os.name = Controlled OS', file=sys.stderr)\n"
         "    print('os.arch = controlled_arch', file=sys.stderr)\n"
@@ -192,14 +194,16 @@ def test_java_env_and_path_choice_preserve_identity(fake_java: Path, monkeypatch
     assert reader.java_identity()["executable"] == str(fake_java.resolve())
 
 
-@pytest.mark.parametrize("version", ["21.0.6", "21.0.7.1", "25"])
+@pytest.mark.parametrize("version", ["21.0.6", "21.0.7.1", "25", ""])
 def test_wrong_java_version_fails_with_observed_identity(
     fake_java: Path, monkeypatch, version
 ) -> None:
     monkeypatch.setenv("TEST_JAVA_VERSION", version)
     with pytest.raises(ValueError, match="Require Java 21.0.7") as caught:
         reader.java_identity()
-    assert version in str(caught.value)
+    # Even a blank value must not absorb the unrelated property on the next line.
+    assert f"observed {version or 'unknown'}" in str(caught.value)
+    assert "PRIVATE_" not in str(caught.value)
 
 
 def test_missing_explicit_java_does_not_fall_back(monkeypatch) -> None:
@@ -214,11 +218,13 @@ def test_java_failure_is_bounded_and_diagnostic(fake_java: Path, monkeypatch, ti
         assert kwargs["timeout"] == 15
         if timeout:
             raise subprocess.TimeoutExpired(argv, 15)
-        return subprocess.CompletedProcess(argv, 1, "", "controlled Java failure")
+        return subprocess.CompletedProcess(argv, 1, "", "Unrecognized option: PRIVATE_OPTION")
 
     monkeypatch.setattr(reader.subprocess, "run", run)
-    with pytest.raises(ValueError, match="Java identity failed|Require Java"):
+    with pytest.raises(ValueError, match="Java identity failed|Require Java") as caught:
         reader.java_identity()
+    assert ("15 seconds" if timeout else "status 1") in str(caught.value)
+    assert "PRIVATE_" not in str(caught.value)
 
 
 @pytest.mark.parametrize("failure", ["nonzero", "wrong-output", "os-error", "timeout"])
@@ -243,16 +249,19 @@ def test_java_source_launcher_failures_are_bounded_and_cleaned(
         return subprocess.CompletedProcess(
             argv,
             2 if failure == "nonzero" else 0,
-            "wrong source-launcher output",
-            "controlled source-launcher diagnostic",
+            "PRIVATE_LAUNCHER_OUTPUT",
+            "Picked up JAVA_TOOL_OPTIONS: -Dexample=PRIVATE_OPTION",
         )
 
     monkeypatch.setattr(reader.subprocess, "run", run)
     with pytest.raises(ValueError, match="Java source launcher failed") as caught:
         reader.java_identity()
     assert len(calls) == 2
-    if failure in ("nonzero", "wrong-output"):
-        assert "controlled source-launcher diagnostic" in str(caught.value)
+    assert "PRIVATE_" not in str(caught.value)
+    if failure == "nonzero":
+        assert "status 2" in str(caught.value)
+    elif failure == "wrong-output":
+        assert "unexpected output" in str(caught.value)
     elif failure == "os-error":
         assert "controlled source-launcher OS failure" in str(caught.value)
     else:
@@ -267,7 +276,14 @@ def test_manifest_reports_exact_jars_and_selected_java(fake_java: Path, monkeypa
     manifest = reader.prepare()
     document = json.loads(manifest.read_text())
     assert document["schema"] == "org.simrecon.imagej-reader-inputs"
-    assert document["java"]["executable"] == str(fake_java.resolve())
+    assert document["java"] == {
+        "executable": str(fake_java.resolve()),
+        "version": "21.0.7",
+        "vendor": "Controlled vendor",
+        "platform": {"os_name": "Controlled OS", "os_arch": "controlled_arch"},
+        "source_launcher_checked": True,
+    }
+    assert "PRIVATE_" not in manifest.read_text()
     assert document["jars"][items[0].name]["sha256"] == hashlib.sha256(b"trusted").hexdigest()
     assert document["jars"][items[0].name]["size_bytes"] == 7
     assert "no interoperability result" in document["purpose"]

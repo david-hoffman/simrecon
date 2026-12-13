@@ -48,8 +48,10 @@ class Readiness:
         self.failed = True
         print(f"FAIL {name}: {category}: {detail[:4000]}\n  next: {next_step}")
 
-    def probe(self, name: str, command: list[str], next_step: str) -> str | None:
-        """Run a bounded local command with no shell or bytecode writes."""
+    def probe(
+        self, name: str, command: list[str], next_step: str, *, read_stderr: bool = False
+    ) -> str | None:
+        """Read the command's documented output stream without mixing in diagnostics."""
         selected = command[0]
         executable = shutil.which(selected)
         # Explicit non-executable paths must reach the PermissionError diagnostic.
@@ -79,11 +81,10 @@ class Readiness:
                 name, "execution failure", f"{type(error).__name__}; errno={error.errno}", next_step
             )
             return None
-        output = (result.stdout + "\n" + result.stderr).strip()
         if result.returncode:
             self.fail(name, "nonzero command", f"status={result.returncode}", next_step)
             return None
-        return output
+        return (result.stderr if read_stderr else result.stdout).strip()
 
 
 def positive_timeout(value: str) -> float:
@@ -195,27 +196,25 @@ def main() -> int:
         "Java",
         [args.java, "-XshowSettings:properties", "-version"],
         "Select JDK 21.0.7 with --java or SIMRECON_JAVA; see bootstrap.md",
+        read_stderr=True,
     )
     if java is not None:
-        properties = dict(
-            re.findall(
-                r"^\s*(java\.(?:version|vendor|runtime.version))\s*=\s*(.*?)\s*$",
-                java,
-                re.MULTILINE,
-            )
-        )
+        fields = ("java.version", "java.vendor", "java.runtime.version")
+        properties = {}
+        for line in java.splitlines():
+            key, separator, value = line.partition("=")
+            key = key.strip()
+            if separator and key in fields:
+                properties[key] = value.strip()
         print(
             "Java: expected=21.0.7; "
-            + "; ".join(
-                f"{key} = {properties.get(key, 'unreported')}"
-                for key in ("java.version", "java.vendor", "java.runtime.version")
-            )
+            + "; ".join(f"{key} = {properties.get(key) or 'unreported'}" for key in fields)
         )
         if properties.get("java.version") != "21.0.7":
             check.fail(
                 "Java",
                 "wrong version",
-                properties.get("java.version", "unreported java.version"),
+                properties.get("java.version") or "unreported java.version",
                 "Select JDK 21.0.7; see docs/operations/bootstrap.md",
             )
     check_python(check, root, setup)

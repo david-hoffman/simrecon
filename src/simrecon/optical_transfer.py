@@ -7,10 +7,12 @@ remain implementation details. For array axes and Fourier conventions see
 docs/architecture/reconstruction-walkthrough.md#axes-units-and-fourier-conventions.
 """
 
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from functools import partial, wraps
-from math import asin, atan, ceil, cos, floor, hypot, isfinite, pi, sin
+from fractions import Fraction
+from functools import wraps
+from math import asin, atan, ceil, cos, floor, fsum, hypot, isfinite, lcm, pi, sin
 from numbers import Integral, Real
 from typing import Any, cast
 
@@ -167,14 +169,11 @@ def _i32(value: int, name: str = "source integer intermediate") -> int:
     return value
 
 
-def _integer(value: Any, name: str, minimum: int = 0, *, require_actual: bool = False) -> int:
+def _integer(value: Any, name: str, minimum: int = 0) -> int:
     """Resolve a nonboolean integral setting within signed32 and its lower bound."""
-    valid = (
-        not issubclass(type(value), (bool, np.bool_)) and issubclass(type(value), Integral)
-        if require_actual
-        else not isinstance(value, (bool, np.bool_)) and isinstance(value, Integral)
-    )
-    if not valid:
+    if issubclass(type(value), (bool, np.bool_, np.timedelta64)) or not issubclass(
+        type(value), Integral
+    ):
         raise OtfError(f"{name} must be an integer")
     result = _i32(int(value), name)
     if result < minimum:
@@ -182,37 +181,21 @@ def _integer(value: Any, name: str, minimum: int = 0, *, require_actual: bool = 
     return result
 
 
-def _scalar(
-    value: Any,
-    name: str,
-    *,
-    positive: bool = False,
-    require_actual: bool = False,
-    widen_signed_magnitude: bool = False,
-) -> float:
+def _scalar(value: Any, name: str, *, positive: bool = False) -> float:
     """Resolve a finite real setting within float32 magnitude, optionally positive."""
-    valid = (
-        not issubclass(type(value), (bool, np.bool_)) and issubclass(type(value), Real)
-        if require_actual
-        else not isinstance(value, (bool, np.bool_)) and isinstance(value, Real)
-    )
-    if not valid:
+    if issubclass(type(value), (bool, np.bool_, np.timedelta64)) or not issubclass(
+        type(value), Real
+    ):
         raise OtfError(f"{name} must be a finite real scalar")
-    magnitude_input = value
-    if require_actual and issubclass(type(value), np.generic):
-        scalar_value = cast("np.generic[Any]", value)
-        if scalar_value.dtype.char == "e" or (
-            widen_signed_magnitude and scalar_value.dtype.kind == "i"
-        ):
-            # Compare half values and signed magnitudes without input-width overflow.
-            magnitude_input = np.generic.item(scalar_value)
-    magnitude: Any = abs(magnitude_input)
-    if magnitude > _F32_MAX:
+    if issubclass(type(value), np.generic):
+        # Compare half values and signed magnitudes without input-width overflow.
+        value = np.generic.item(cast("np.generic[Any]", value))
+    if abs(value) > _F32_MAX:
         raise OtfError(f"{name} exceeds float32 magnitude")
     result = float(value)
     if not isfinite(result) or (positive and result <= 0):
         raise OtfError(f"{name} is outside its finite physical representation")
-    if require_actual and abs(result) > _F32_MAX:
+    if abs(result) > _F32_MAX:
         raise OtfError(f"{name} exceeds float32 magnitude")
     return result
 
@@ -248,11 +231,11 @@ def _values(
     *,
     exact: bool,
     complex_ok: bool = False,
-    wide_bound: bool = False,
 ) -> None:
     """Check source-float magnitude and optional exact float32/complex64 values."""
     _finite(array, name)
-    bound = np.float64(_F32_MAX) if wide_bound else _F32_MAX
+    # A Python float would be narrowed to the array dtype for a half input.
+    bound = np.float64(_F32_MAX)
     if complex_ok:
         if (np.abs(np.real(array)) > bound).any() or (np.abs(np.imag(array)) > bound).any():
             raise OtfError(f"{name} exceeds complex64 magnitude")
@@ -373,7 +356,7 @@ def _matches_transfer_reference(reference: Any) -> bool:
     return True
 
 
-def validate_optical_transfer(transfer: Any, *, require_actual: bool = False) -> _Transfer:
+def validate_optical_transfer(transfer: Any, *, require_actual: bool = False) -> _CheckedTransfer:
     """Validate a transfer record without copying or quantizing its samples.
 
     Parameters
@@ -382,14 +365,13 @@ def validate_optical_transfer(transfer: Any, *, require_actual: bool = False) ->
         Complete finite, owned, read-only complex128 tables and source metadata.
         Unlike declaration input, computed samples need not be complex64-exact.
     require_actual : bool, optional
-        Use actual Python/NumPy types and base descriptors when validating
-        acquisition/workflow inputs rather than trusting advertised attributes.
+        Include detailed layout mismatch diagnostics for acquisition/workflow inputs.
 
     Returns
     -------
-    OpticalTransfer or _CheckedTransfer
-        The original record, or checked metadata borrowing the same sample
-        storage. Neither path changes the caller's arrays or normalizes values.
+    _CheckedTransfer
+        Validated metadata with binary64 increments, borrowing the checked
+        sample storage for every interpolation in the current call.
 
     Raises
     ------
@@ -403,48 +385,32 @@ def validate_optical_transfer(transfer: Any, *, require_actual: bool = False) ->
     See
     docs/architecture/reconstruction-walkthrough.md#optical-transfer-explicit-tables-or-bead-calibration.
     """
-    transfer_type_valid = (
-        issubclass(type(transfer), OpticalTransfer)
-        if require_actual
-        else isinstance(transfer, OpticalTransfer)
-    )
-    if not transfer_type_valid:
+    if not issubclass(type(transfer), OpticalTransfer):
         raise OtfError("transfer must be an OpticalTransfer record")
     array = transfer.samples
-    array_type_valid = (
-        issubclass(type(array), np.ndarray) if require_actual else isinstance(array, np.ndarray)
-    )
-    if not array_type_valid:
+    if not issubclass(type(array), np.ndarray):
         raise OtfError("transfer samples must be an owned complex128 array")
     layout = transfer.layout
-    if require_actual:
-        if not issubclass(type(layout), str):
-            raise OtfError("unsupported transfer layout; use radial or full")
-        layout = str.__str__(layout)
-    samples = np.asarray(array) if require_actual else array
+    if not issubclass(type(layout), str):
+        raise OtfError("unsupported transfer layout; use radial or full")
+    layout = str.__str__(layout)
+    samples = np.asarray(array)
     _table_shape(samples, layout, describe_layout_mismatch=require_actual)
-    flags = np.ndarray.flags.__get__(array) if require_actual else array.flags
+    flags = np.ndarray.flags.__get__(array)
     if samples.dtype != np.complex128 or flags.writeable or not flags.owndata:
         raise OtfError("transfer samples must be owned, read-only complex128")
     _finite(samples, "transfer samples")
-    dkr = _scalar(transfer.dkr_cyc_um, "transfer dkr", positive=True, require_actual=require_actual)
-    dkz = _scalar(transfer.dkz_cyc_um, "transfer dkz", positive=True, require_actual=require_actual)
-    norders = _integer(transfer.norders, "norders", 1, require_actual=require_actual)
+    dkr = _scalar(transfer.dkr_cyc_um, "transfer dkr", positive=True)
+    dkz = _scalar(transfer.dkz_cyc_um, "transfer dkz", positive=True)
+    norders = _integer(transfer.norders, "norders", 1)
     if norders != samples.shape[0]:
         raise OtfError("transfer norders disagrees with samples")
     revision = transfer.source_revision
-    if require_actual:
-        if not issubclass(type(revision), str) or str.__str__(revision) != "SVN307":
-            raise OtfError("invalid transfer source identity: source_revision")
-        if not _matches_transfer_reference(transfer.reference_sha256):
-            raise OtfError("invalid transfer source identity: reference_sha256")
-        return _CheckedTransfer(samples, layout, dkr, dkz, norders)
-    if revision != "SVN307":
-        raise OtfError("invalid transfer source identity")
-    reference = transfer.reference_sha256
-    if reference != _REFERENCE:
-        raise OtfError("invalid transfer source identity")
-    return transfer
+    if not issubclass(type(revision), str) or str.__str__(revision) != "SVN307":
+        raise OtfError("invalid transfer source identity: source_revision")
+    if not _matches_transfer_reference(transfer.reference_sha256):
+        raise OtfError("invalid transfer source identity: reference_sha256")
+    return _CheckedTransfer(samples, layout, dkr, dkz, norders)
 
 
 def _floor32(value: float) -> int:
@@ -465,6 +431,18 @@ def _address(value: int, count: int) -> int:
     if not 0 <= value < count:
         raise OtfError("source flat access leaves the order allocation")
     return value
+
+
+def _constant_stencil(vertices: list[complex], *fractions: float) -> complex | None:
+    """Return a common value on the contributing face of a fully read stencil."""
+    # Match the nested lower/upper reads, outermost axis first. Check each
+    # weight separately: a product of small positive weights can underflow.
+    active = [0]
+    for fraction in fractions:
+        weights = (1 - fraction, fraction)
+        active = [2 * i + j for i in active for j, weight in enumerate(weights) if weight > 0]
+    first = vertices[active[0]]
+    return first if all(vertices[i] == first for i in active) else None
 
 
 def interpolate_radial_stencil(flat: _C128, k: int, u: float, t: float) -> complex:
@@ -499,7 +477,13 @@ def interpolate_radial_stencil(flat: _C128, k: int, u: float, t: float) -> compl
     j1 = 0 if j == k - 1 else _i32(j + 1)
     lower, upper = _i32(i * k), _i32(_i32(i + 1) * k)
     offsets = [_address(_i32(base + z), flat.size) for base in (lower, upper) for z in (j, j1)]
-    v00, v01, v10, v11 = (complex(flat[index]) for index in offsets)
+    vertices = [complex(flat[index]) for index in offsets]
+    # Read every vertex first. Rounding the weighted sum of a constant can
+    # otherwise create a spurious energy difference in the overlap fit.
+    constant = _constant_stencil(vertices, a, c)
+    if constant is not None:
+        return constant
+    v00, v01, v10, v11 = vertices
     return (1 - a) * ((1 - c) * v00 + c * v01) + a * ((1 - c) * v10 + c * v11)
 
 
@@ -553,9 +537,12 @@ def interpolate_full_stencil(
             base = _i32(zbase + _i32(row * x))
             for column in (i, i1):
                 vertices.append(complex(flat[_address(_i32(base + column), flat.size)]))
-    weights = ((1 - b) * (1 - a), (1 - b) * a, b * (1 - a), b * a)
-    value = (1 - c) * sum(w * cell for w, cell in zip(weights, vertices[:4], strict=True))
-    value += c * sum(w * cell for w, cell in zip(weights, vertices[4:], strict=True))
+    # A constant stencil still requires all eight addresses and reflection.
+    value = _constant_stencil(vertices, c, b, a)
+    if value is None:
+        weights = ((1 - b) * (1 - a), (1 - b) * a, b * (1 - a), b * a)
+        value = (1 - c) * sum(w * cell for w, cell in zip(weights, vertices[:4], strict=True))
+        value += c * sum(w * cell for w, cell in zip(weights, vertices[4:], strict=True))
     return value.conjugate() if reflected else value
 
 
@@ -740,17 +727,17 @@ def interpolate_transfer_queries(
     return result
 
 
-def _bins(value: Any, name: str, length: int, *, require_actual: bool = False) -> tuple[int, ...]:
+def _bins(value: Any, name: str, length: int) -> tuple[int, ...]:
     """Resolve a fixed-length sequence of nonnegative signed32 integer bounds."""
     if isinstance(value, (str, bytes)):
         raise OtfError(f"{name} must be an integer sequence")
     items = tuple(value)
     if len(items) != length:
         raise OtfError(f"{name} requires {length} integers")
-    return tuple(_integer(item, name, require_actual=require_actual) for item in items)
+    return tuple(_integer(item, name) for item in items)
 
 
-def _map(value: Any, name: str, shape: tuple[int, ...], *, wide_bound: bool = False) -> _F64 | None:
+def _map(value: Any, name: str, shape: tuple[int, ...]) -> _F64 | None:
     """Copy an optional finite real correction map to writable float64 storage."""
     if value is None:
         return None
@@ -758,7 +745,7 @@ def _map(value: Any, name: str, shape: tuple[int, ...], *, wide_bound: bool = Fa
     if array.shape != shape:
         raise OtfError(f"{name} must have shape {shape}")
     _extent(shape, 8)
-    _values(array, name, exact=False, wide_bound=wide_bound)
+    _values(array, name, exact=False)
     return np.array(array, dtype=np.float64, copy=True)
 
 
@@ -943,6 +930,224 @@ def signed_fourier_indices(length: int) -> _F64:
     return np.where(indices <= length // 2, indices, indices - length)
 
 
+def _project_lateral_even_inplace(shifted: _F64) -> None:
+    """Apply the axial conjugate projection exactly in integer-centered space.
+
+    For real data, conj(F[-kz,ky,kx]) = F[kz,-ky,-kx]. Averaging that with
+    F[kz,ky,kx] transforms the lateral even part. The real sphere divisor is
+    even in kz, so projection commutes with compensation and radial averaging.
+    Removing the odd part here preserves its exact null through the FFT.
+    """
+    p, z, ny, nx = shifted.shape
+    reflection = np.ix_(-np.arange(ny), -np.arange(nx))
+    for slot, section in np.ndindex(p, z):
+        plane = shifted[slot, section]
+        plane += plane[reflection]
+        plane *= 0.5
+
+
+def _reduce_root_cycles(groups: dict[int, int], period: int) -> dict[int, int]:
+    """Reduce a sparse polynomial at a primitive root of unity exactly.
+
+    For each prime power q**a dividing the period, exponents separated by
+    period/q form a zero sum. They run through the q choices of the highest
+    base-q digit modulo q**a, without changing any other prime-power residue.
+    Eliminate one digit throughout. The remaining products of prime-power
+    bases span the field and number phi(period), so a null reduces to zero.
+    """
+    groups = {t: w for t, w in groups.items() if w}
+    remaining = period
+    prime = 2
+    while remaining > 1 and groups:
+        if prime * prime > remaining:
+            prime = remaining
+        if remaining % prime:
+            prime += 1
+            continue
+        remaining //= prime
+        place = 1
+        while remaining % prime == 0:
+            remaining //= prime
+            place *= prime
+        # Eliminate a least-populated digit to keep sparse inputs sparse.
+        counts = Counter(t // place % prime for t in groups)
+        if len(counts) < prime:
+            continue
+        digit = min(counts, key=counts.__getitem__)
+        step = period // prime
+        for t in [t for t in groups if t // place % prime == digit]:
+            weight = groups.pop(t)
+            for offset in range(step, period, step):
+                other = (t + offset) % period
+                groups[other] = groups.get(other, 0) - weight
+                if not groups[other]:
+                    del groups[other]
+    return groups
+
+
+# The validated counts are binary32-exact and gains are binary64. Each
+# edge pass introduces at most one further factor of the largest (power of
+# two) denominator of the ten binary64 weights used by the bead operator.
+_COUNT_SCALE = 1 << 149
+_GAIN_SCALE = 1 << 1074
+_EDGE_RATIOS = tuple(((1 - sin((k + 0.5) * pi / 20)) / 2).as_integer_ratio() for k in range(10))
+_EDGE_SCALE = max(d for _, d in _EDGE_RATIOS)
+_EDGE_UNITS = tuple(n * (_EDGE_SCALE // d) for n, d in _EDGE_RATIOS)
+_SIGN_SCALE = _COUNT_SCALE * _GAIN_SCALE * _EDGE_SCALE**2
+
+
+def _bead_sign_rows(source: NDArray[Any], slopes: _F64 | None) -> Iterator[list[int]]:
+    """Replay count times gain and the fixed edges in exact integer units.
+
+    Preserve the product at every detector site until Fourier terms cancel.
+    Only row storage is needed. Vertical changes all use the same initial
+    difference, then each horizontal difference uses the updated endpoints.
+    """
+    ny, nx = source.shape
+
+    def counts(iy: int) -> list[int]:
+        row = [0] * nx
+        for ix in np.flatnonzero(source[iy]).tolist():
+            value = float(source[iy, ix])
+            if iy == ny - 1 and ix == nx - 1 and value < 0:
+                value = float(source[iy, ix - 1])
+            n, d = value.as_integer_ratio()
+            gain = _GAIN_SCALE
+            if slopes is not None:
+                a, b = float(slopes[iy, ix]).as_integer_ratio()
+                gain = a * (_GAIN_SCALE // b)
+            row[ix] = n * (_COUNT_SCALE // d) * gain
+        return row
+
+    top, bottom = counts(0), counts(ny - 1)
+    vertical = [b - a for a, b in zip(top, bottom, strict=True)]
+    for iy in range(ny):
+        row = top if iy == 0 else bottom if iy == ny - 1 else counts(iy)
+        opposite = ny - 1 - iy
+        weight = (_EDGE_UNITS[iy] if iy < 10 else 0) - (
+            _EDGE_UNITS[opposite] if opposite < 10 else 0
+        )
+        for ix, delta in enumerate(vertical):
+            row[ix] = row[ix] * _EDGE_SCALE + weight * delta
+        horizontal = row[-1] - row[0]
+        # The literal Y-based subtraction may land in either padding column.
+        padded = [v * _EDGE_SCALE for v in row] + [0, 0]
+        for k, units in enumerate(_EDGE_UNITS):
+            change = units * horizontal
+            padded[k] += change
+            padded[ny - 1 - k] -= change
+        yield padded[:nx]
+
+
+def _bead_phase_residues(
+    raw: NDArray[Any],
+    slopes: _F64 | None,
+    steps: list[tuple[int, int, int, int, float]],
+    period: int,
+) -> dict[float, dict[int, int]]:
+    """Group exact Fourier phases separately for each sphere divisor.
+
+    Replay one validated plane at a time before constant background
+    subtraction. The map offset, including any spatial variation, is the
+    same across phases and cancels in every nonzero phase order.
+    """
+    groups: dict[float, dict[int, int]] = {s: {} for *_, s in steps}
+    terms = [(sx, sy, sz, origin, groups[s]) for sx, sy, sz, origin, s in steps]
+    for iz, source in enumerate(raw):
+        # X>=8 makes every lateral frequency at X//8 nonzero. Subtracting
+        # a constant exactly keeps uniform backgrounds out of the inner sum.
+        baseline = 0
+        for iy, row in enumerate(_bead_sign_rows(source, slopes)):
+            if iy == 0:
+                baseline = row[0]
+            for ix, value in enumerate(row):
+                amplitude = value - baseline
+                if not amplitude:
+                    continue
+                for sx, sy, sz, origin, group in terms:
+                    turn = (ix * sx + iy * sy + iz * sz - origin) % period
+                    turn = min(turn, period - turn)
+                    group[turn] = group.get(turn, 0) + amplitude
+    return groups
+
+
+def _bead_sign_sum(exposures: list[dict[int, int]], slot: int, period: int, count: int) -> float:
+    """Combine phase and spatial cosines without rounding phase weights first."""
+    p = len(exposures)
+    order = (slot + 1) // 2
+    # sin(a) = cos(a-pi/2). Four exponentials give 4*cos(a)*cos(b).
+    offset = 0 if slot % 2 else period // 4
+    groups: dict[int, int] = {}
+    for phase, exposure in enumerate(exposures):
+        a = order * phase * (period // p) - offset
+        for b, weight in exposure.items():
+            for turn in (a + b, a - b, b - a, -a - b):
+                t = turn % period
+                groups[t] = groups.get(t, 0) + weight
+    reduced = _reduce_root_cycles(groups, period)
+    # The polynomial is real. Measure its cosine angles from the nearest
+    # quarter turn so that the real part of either imaginary unit is exact.
+    return fsum(
+        (weight / _SIGN_SCALE) * sin(2 * pi * ((period // 4 - min(t, period - t)) / period))
+        for t, weight in reduced.items()
+    ) / (4 * p * count)
+
+
+def _refine_bead_sign_inplace(
+    radial: _C128,
+    raw: NDArray[Any],
+    slopes: _F64 | None,
+    center: _F64,
+    peaks: _F64,
+    rows: NDArray[np.intp],
+    columns: NDArray[np.intp],
+    axial: int,
+    divisors: _F64,
+) -> None:
+    """Refine cancellation-sensitive sign samples before scaling and masking."""
+    p, nz, ny, nx = raw.shape
+    r = nx // 8
+    # Use the roundoff scale of a separable finite sum plus the radial sum
+    # to select the evaluation method only. No threshold sets a sign or zero.
+    error = (p + nx + ny + nz + rows.size) * np.finfo(np.float64).eps
+    by_weights: dict[tuple[float, ...], list[int]] = {}
+    for slot in range(1, p):
+        smallest = float(np.min(np.abs(divisors[slot])))
+        sample = abs(float(radial[slot, r, axial].real))
+        if peaks[slot] and sample * smallest <= error * nz * ny * nx * peaks[slot]:
+            by_weights.setdefault(tuple(divisors[slot].tolist()), []).append(slot)
+    if not by_weights:
+        return
+    # A binary64 center is a rational number. Its extra powers of two
+    # enlarge the cycle period, without allocating an array of that length.
+    (cx, dx), (cy, dy), (cz, dz) = (float(c).as_integer_ratio() for c in center)
+    period = lcm(4, p, nx * dx, ny * dy, nz * dz if axial else 1)
+    ox = cx * (period // (nx * dx))
+    oy = cy * (period // (ny * dy))
+    oz = cz * (period // (nz * dz)) if axial else 0
+    # Axial projection averages the two partner values. The self-paired
+    # Nyquist has the positive index on both visits, even for a fractional z.
+    partners = (1, -1) if axial and nz > 2 else (axial,)
+    for weights, slots in by_weights.items():
+        steps = []
+        for row, column, sphere in zip(rows, columns, weights, strict=True):
+            kx = int(column)
+            ky = int(row) if row <= ny // 2 else int(row) - ny
+            for kz in partners:
+                origin = kx * ox + ky * oy + kz * oz
+                steps.append(
+                    (kx * (period // nx), ky * (period // ny), kz * (period // nz), origin, sphere)
+                )
+        exposures = [_bead_phase_residues(image, slopes, steps, period) for image in raw]
+        for slot in slots:
+            # Only cells sharing a divisor can cancel before compensation.
+            value = fsum(
+                _bead_sign_sum([e[s] for e in exposures], slot, period, len(steps)) / s
+                for s in exposures[0]
+            )
+            radial.real[slot, r, axial] = radial.real[slot, r, -axial] = value
+
+
 def build_bead_radial_quadratures(
     spatial: _F64,
     center: _F64,
@@ -952,6 +1157,9 @@ def build_bead_radial_quadratures(
     spacing: float,
     angle: float,
     compensate: bool,
+    fix_radial_from: int,
+    raw: NDArray[Any],
+    slopes: _F64 | None,
 ) -> _C128:
     """Transform, center, compensate and radially average bead quadratures.
 
@@ -971,6 +1179,14 @@ def build_bead_radial_quadratures(
     compensate : bool
         Divide by the order-shifted continuum sphere response; requires
         multiple phases and positive diameter, with finite nonzero divisors.
+    fix_radial_from : int
+        First radius of subsequent radial repair, zero if disabled. Selects
+        which axial sample determines the sign used in order combination.
+    raw : numpy.ndarray
+        Validated bead observations before background subtraction, borrowed
+        for cancellation-sensitive sign decisions.
+    slopes : numpy.ndarray or None
+        Camera slope map only when the camera correction is selected.
 
     Returns
     -------
@@ -981,7 +1197,8 @@ def build_bead_radial_quadratures(
     Notes
     -----
     The forward transform is an unnormalized negative-exponential sum over
-    true Z,Y,X; the positive ramp recenters all three axes before compensation.
+    true Z,Y,X. A circular shift and positive residual ramp recenter all
+    three axes before compensation.
     Sphere shifts use order/(maximum_order*spacing), not native radius alone.
     Average actual stored x-half cells by rounded integer radius, without
     full-plane weights. Then project axial conjugate pairs, making z=0 and
@@ -990,13 +1207,30 @@ def build_bead_radial_quadratures(
     docs/architecture/reconstruction-walkthrough.md#optical-transfer-explicit-tables-or-bead-calibration.
     """
     p, z, ny, nx = spatial.shape
-    transformed = rfftn(spatial, axes=(1, 2, 3))
+    # Implement whole-pixel phase factors by exact periodic permutations.
+    whole = np.rint(center).astype(np.intp)
+    shifted = np.roll(spatial, -whole, axis=(3, 2, 1))
+    residual = center - whole
+    fractional = bool(residual.any())
+    if not fractional:
+        # A fractional ramp can mix odd components into the projected real
+        # part, including at the self-paired positive axial Nyquist.
+        _project_lateral_even_inplace(shifted)
+    axes = (1, 2, 3)
+    peaks = np.maximum(shifted.max(axis=axes), -shifted.min(axis=axes))
+    transformed = cast(_C128, rfftn(shifted, axes=(1, 2, 3)))
+    del shifted
     x = np.arange(nx // 2 + 1, dtype=np.float64)[None, None, :]
     y = signed_fourier_indices(ny)[None, :, None]
     axial = signed_fourier_indices(z)[:, None, None]
-    transformed *= np.exp(
-        2j * pi * (x * center[0] / nx + y * center[1] / ny + axial * center[2] / z)
-    )
+    radius = np.rint(np.hypot(x[0], y[0])).astype(np.int64)
+    rows, columns = np.nonzero(radius == nx // 8)
+    # A radial repair will replace the sign sample by the first axial pair.
+    sign_z = int(z > 1 and 0 < fix_radial_from <= nx // 8)
+    divisors = np.ones((p, rows.size), dtype=np.float64)
+    if fractional:
+        dx, dy, dz = residual
+        transformed *= np.exp(2j * pi * (x * dx / nx + y * dy / ny + axial * dz / z))
     if compensate:
         for slot in range(p):
             order = (slot + 1) // 2
@@ -1026,9 +1260,9 @@ def build_bead_radial_quadratures(
             _finite(sphere, "sphere divisor")
             if (sphere == 0).any():
                 raise OtfError("zero or unresolved continuum sphere divisor")
+            divisors[slot] = sphere[sign_z, rows, columns]
             transformed[slot] /= sphere
     _finite(transformed, "centered bead transform")
-    radius = np.rint(np.hypot(x[0], y[0])).astype(np.int64)
     radial = np.zeros((p, nx // 2 + 1, z), dtype=np.complex128)
     for r in range(nx // 2 + 1):
         selected = radius == r
@@ -1039,6 +1273,7 @@ def build_bead_radial_quadratures(
     for j in range(1, z // 2 + 1):
         value = (radial[:, :, j] + radial[:, :, z - j].conj()) / 2
         radial[:, :, j], radial[:, :, z - j] = value, value.conj()
+    _refine_bead_sign_inplace(radial, raw, slopes, center, peaks, rows, columns, sign_z, divisors)
     return radial
 
 
@@ -1225,6 +1460,16 @@ def normalize_and_combine_bead_quadratures(
     return combined, factors, angles
 
 
+def _bead_bound_value(value: Any) -> Any:
+    """Preserve the original precision of a validated bead declaration for comparison."""
+    if issubclass(type(value), np.generic):
+        value = np.generic.item(value)
+        # A longdouble can survive item() and cannot order directly with Fraction.
+        if isinstance(value, np.floating):
+            return Fraction(*value.as_integer_ratio())
+    return value
+
+
 @_operation
 def prepare_bead_otf(
     raw: Any,
@@ -1344,31 +1589,24 @@ def prepare_bead_otf(
     _extent(array.shape, 8)
     _extent((p, z, n, x // 2 + 1), 16)
     _extent((p, x // 2 + 1, z), 16)
-    resolve_scalar = partial(
-        _scalar, require_actual=added_geometry, widen_signed_magnitude=added_geometry
-    )
     scalars = {
-        "dxy_um": resolve_scalar(dxy_um, "dxy_um", positive=True),
-        "dz_um": resolve_scalar(dz_um, "dz_um", positive=True),
-        "linespacing_um": resolve_scalar(linespacing_um, "linespacing_um", positive=True),
-        "bead_diameter_um": resolve_scalar(bead_diameter_um, "bead_diameter_um"),
-        "carrier_angle_rad": resolve_scalar(carrier_angle_rad, "carrier_angle_rad"),
-        "numerical_aperture": resolve_scalar(
-            numerical_aperture, "numerical_aperture", positive=True
-        ),
-        "immersion_index": resolve_scalar(immersion_index, "immersion_index", positive=True),
+        "dxy_um": _scalar(dxy_um, "dxy_um", positive=True),
+        "dz_um": _scalar(dz_um, "dz_um", positive=True),
+        "linespacing_um": _scalar(linespacing_um, "linespacing_um", positive=True),
+        "bead_diameter_um": _scalar(bead_diameter_um, "bead_diameter_um"),
+        "carrier_angle_rad": _scalar(carrier_angle_rad, "carrier_angle_rad"),
+        "numerical_aperture": _scalar(numerical_aperture, "numerical_aperture", positive=True),
+        "immersion_index": _scalar(immersion_index, "immersion_index", positive=True),
     }
-    if scalars["bead_diameter_um"] < 0:
+    if _bead_bound_value(bead_diameter_um) < 0:
         raise OtfError("bead diameter must be nonnegative")
-    if scalars["numerical_aperture"] > scalars["immersion_index"]:
+    if _bead_bound_value(numerical_aperture) > _bead_bound_value(immersion_index):
         raise OtfError("numerical aperture exceeds immersion index")
-    wavelength = _integer(wavelength_nm, "wavelength_nm", 1, require_actual=added_geometry)
+    wavelength = _integer(wavelength_nm, "wavelength_nm", 1)
     background = (
-        None
-        if background_counts is None
-        else resolve_scalar(background_counts, "background_counts")
+        None if background_counts is None else _scalar(background_counts, "background_counts")
     )
-    if background is not None and background < 0:
+    if background_counts is not None and _bead_bound_value(background_counts) < 0:
         raise OtfError("background_counts must be nonnegative")
     flags = {
         "compensate_bead": compensate_bead,
@@ -1387,23 +1625,17 @@ def prepare_bead_otf(
             raise OtfError(f"{name} must be a boolean")
     if compensate_bead and (p == 1 or scalars["bead_diameter_um"] == 0):
         raise OtfError("single-phase or zero-diameter bead compensation is unsupported")
-    start = _integer(fix_radial_from, "fix_radial_from", require_actual=added_geometry)
-    bins = _bins(cleanup_axial_bins, "cleanup_axial_bins", 3, require_actual=added_geometry)
-    origin = (
-        None
-        if origin_fit_bins is None
-        else _bins(origin_fit_bins, "origin_fit_bins", 2, require_actual=added_geometry)
-    )
+    start = _integer(fix_radial_from, "fix_radial_from")
+    bins = _bins(cleanup_axial_bins, "cleanup_axial_bins", 3)
+    origin = None if origin_fit_bins is None else _bins(origin_fit_bins, "origin_fit_bins", 2)
     if origin is not None and not 1 <= origin[0] < origin[1] <= x // 2:
         raise OtfError("origin fit needs 1<=a<b<=N/2")
-    camera = _map(background_map, "background_map", (n, x), wide_bound=added_geometry)
-    slopes = _map(slope_map, "slope_map", (n, x), wide_bound=added_geometry)
+    camera = _map(background_map, "background_map", (n, x))
+    slopes = _map(slope_map, "slope_map", (n, x))
     if (camera is None) != (slopes is None):
         raise OtfError("background and slope maps must be supplied together")
-    exposures = _map(
-        exposure_background_counts, "exposure_background_counts", (z, p), wide_bound=added_geometry
-    )
-    _values(array, "raw", exact=True, wide_bound=added_geometry)
+    exposures = _map(exposure_background_counts, "exposure_background_counts", (z, p))
+    _values(array, "raw", exact=True)
     dkr = 1 / (n * scalars["dxy_um"])
     dkz = 1 / (z * scalars["dz_um"])
     _scalar(dkr, "derived transfer dkr", positive=True)
@@ -1438,10 +1670,12 @@ def prepare_bead_otf(
                 b = plane[np.ix_(border, border_x)].mean()
             backgrounds[section, phase] = b
             apodize_bead_edges_inplace(plane)
+            del plane
     # Center the edge-treated observations before subtracting the chosen offsets.
     center = locate_bead_center(images)
     images -= backgrounds.T[:, :, None, None]
     separated, phases = separate_bead_phase_quadratures(images)
+    del images
     radial = build_bead_radial_quadratures(
         separated,
         center,
@@ -1451,6 +1685,9 @@ def prepare_bead_otf(
         scalars["linespacing_um"],
         scalars["carrier_angle_rad"],
         compensate_bead,
+        start,
+        array,
+        slopes if exposures is None else None,
     )
     # Repair r=0 first, then axial zero; source-safe flat aliases stay literal.
     if fix_axial_axis:

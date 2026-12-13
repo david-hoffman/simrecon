@@ -11,7 +11,7 @@ from ..acquisition.layout import REFERENCE, TwoDPlaneInputs
 from ..acquisition.modes import AcquisitionBands
 from ..models import SimreconError
 from ..optical_transfer import OpticalTransfer, PreparedOtf
-from ..reconstruction.known_parameters import KnownReconstruction
+from ..reconstruction.known_parameters import KnownReconstruction, ReconstructionError
 from ..reconstruction.parameter_estimation import EstimatedParameters
 
 
@@ -85,10 +85,14 @@ def raise_workflow_error(code: str, message: str, stage: str = "declaration") ->
 def extract_stage_error_indices(error: BaseException) -> tuple[int | None, int | None]:
     """Read active stage indices without replaying a failed operation.
 
-    Only the named acquisition/estimation modules contribute literal t/d locals
+    Known reconstruction receives one time slice, so its caller supplies the
+    global time and the error carries the active direction. Only the named
+    acquisition/estimation modules contribute literal t/d locals
     or matching self attributes. Preserve that whitelist and those local names;
     traceback order determines which observed indices remain.
     """
+    if isinstance(error, ReconstructionError):
+        return None, error.direction_index
     time = direction = None
     tb = error.__traceback__
     while tb is not None:

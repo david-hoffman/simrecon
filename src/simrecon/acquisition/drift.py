@@ -8,11 +8,12 @@ See docs/architecture/reconstruction-walkthrough.md#selected-acquisition-extensi
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import numpy as np
 
 from .layout import AcquisitionModeError, Array, ModeEvent, event, finite, signed
-from .preparation import apodize_frame_edges_inplace
+from .preparation import _lateral_transform, apodize_frame_edges_inplace
 
 
 def signed_frequency_indices(length: int) -> Array:
@@ -132,7 +133,9 @@ def estimate_correlation_displacement(
     weighted = np.zeros_like(values)
     weighted[nonzero] = magnitudes[nonzero] ** exponent * np.exp(1j * np.angle(values[nonzero]))
     if hpf > 0:
-        weighted *= (1 - np.exp(-((radial[selected] / (hpf * radius)) ** 2))) ** 2
+        # exp(-u) can round to one even when the squared high-pass response
+        # is representable. expm1 preserves that response down to small u.
+        weighted *= np.expm1(-((radial[selected] / (hpf * radius)) ** 2)) ** 2
     cross[:, selected] = weighted
     finite(cross, "drift cross spectrum")
     real = np.fft.irfftn(cross, s=(nz, ny, x), axes=(0, 1, 2), norm="forward")
@@ -277,7 +280,7 @@ def estimate_between_direction_drift(
                     centers[d, h] += (raw - background) / (phases * volume)
             apodize_frame_edges_inplace(centers[d, h], 10)
     finite(centers, "between prepass centers")
-    fourier = np.fft.rfftn(centers, axes=(1, 2, 3))
+    fourier = np.fft.fft(_lateral_transform(centers), axis=1)
     finite(fourier, "between prepass transform")
     event(
         trace,
@@ -310,6 +313,32 @@ def estimate_between_direction_drift(
     return result
 
 
+def _cubic_coefficients(relative: Array, rhs: Array) -> list[list[Fraction]]:
+    """Solve the two unweighted regressions exactly for the binary64 inputs."""
+    # Widely separated clocks can lose entire columns in floating-point QR.
+    # Only three powers are fitted, so accumulate [A.T @ A | A.T @ rhs]
+    # as a fixed 3 by 5 rational system, including every repeated observation.
+    system = [[Fraction() for _ in range(5)] for _ in range(3)]
+    for timestamp, (dx, dy) in zip(relative, rhs, strict=True):
+        time = Fraction(float(timestamp))
+        row = (time, time**2, time**3, Fraction(float(dx)), Fraction(float(dy)))
+        for i in range(3):
+            for j in range(5):
+                system[i][j] += row[i] * row[j]
+
+    # Full column rank makes the Gram matrix positive definite, hence all
+    # three pivots are nonzero without any numerical threshold or pivoting.
+    for i in range(3):
+        pivot = system[i][i]
+        system[i] = [entry / pivot for entry in system[i]]
+        for j in range(3):
+            if j != i:
+                factor = system[j][i]
+                for k in range(5):
+                    system[j][k] -= factor * system[i][k]
+    return [row[3:] for row in system]
+
+
 def fit_cubic_drift_inplace(
     samples: Array,
     evaluation: Array,
@@ -340,8 +369,9 @@ def fit_cubic_drift_inplace(
     Notes
     -----
     Subtract samples[0] from sample entries 1 onward; fit powers 1,2,3 to
-    displacement-displacement[0] by QR, without a fitted constant. Then subtract
-    the current samples[0] from each evaluation entry in sequence. If vectors
+    displacement-displacement[0] by unweighted least squares, without a fitted
+    constant. Then subtract the current samples[0] from each evaluation entry
+    in sequence. If vectors
     alias, evaluation[0] sets that shared origin to zero, so later entries are
     not shifted twice. A distinct 3D header-prefix view stays mutated for later
     times; the caller subtracts measured direction midpoints after this fit.
@@ -361,14 +391,24 @@ def fit_cubic_drift_inplace(
     rhs = displacement[1:] - displacement[0]
     finite(matrix, "cubic power design")
     finite(rhs, "cubic displacement differences")
-    q, r = np.linalg.qr(matrix, mode="reduced")
-    coefficients = np.linalg.solve(r, q.T @ rhs)
+    if not matrix[:, 2].any():
+        raise AcquisitionModeError("cubic power design underflowed")
+    exact = _cubic_coefficients(relative, rhs)
+    coefficients = np.array(exact, dtype=np.float64)
     finite(coefficients, "cubic coefficients")
     for i in range(len(evaluation)):
         evaluation[i] -= samples[0]
-    evaluation_design = np.column_stack((evaluation, evaluation**2, evaluation**3))
-    finite(evaluation_design, "cubic evaluation powers")
-    evaluated = displacement[0] + evaluation_design @ coefficients
+    # Rounding the coefficients before evaluation can lose the entire
+    # displacement at a distant timestamp. Round only the final prediction.
+    origin = [Fraction(float(value)) for value in displacement[0]]
+    evaluated = np.empty((len(evaluation), 2))
+    c1, c2, c3 = exact
+    for i, timestamp in enumerate(evaluation):
+        time = Fraction(float(timestamp))
+        for axis in range(2):
+            evaluated[i, axis] = float(
+                origin[axis] + time * (c1[axis] + time * (c2[axis] + time * c3[axis]))
+            )
     finite(evaluated, "cubic evaluated displacement")
     event(
         trace,

@@ -52,11 +52,18 @@ if tool == 'uv':
     print('uv 0.1.0' if failure == 'uv-version' else 'uv 0.12.19')
 elif tool == 'java':
     assert args == ['-XshowSettings:properties', '-version']
-    print('java.version = ' + ('17.0.1' if failure == 'java-version' else '21.0.7'))
-    print('java.vendor = permitted alternative vendor')
-    print('java.runtime.version = 21.0.7+6-test')
+    # JDK -XshowSettings and -version write to standard error.
+    sys.stdout = sys.stderr
+    version = {'java-version': '17.0.1', 'java-empty-version': ''}.get(failure, '21.0.7')
+    details = failure != 'java-empty-details'
+    print('java.version = ' + version)
     print('user.home = SYNTHETIC_PRIVATE_HOME_DO_NOT_ECHO')
+    print('java.vendor = ' + ('permitted alternative vendor' if details else ''))
     print('custom.secret = SYNTHETIC_SECRET_PROPERTY_DO_NOT_ECHO')
+    print('java.runtime.version = ' + ('21.0.7+6-test' if details else ''))
+    print('Picked up JAVA_TOOL_OPTIONS: -Dexample=SYNTHETIC_OPTION_DO_NOT_ECHO')
+    if failure == 'java-nonzero':
+        sys.exit(13)
 elif tool == 'make':
     assert args == ['--version'], 'readiness attempted Make setup target'
     print('GNU Make 4.3')
@@ -76,6 +83,7 @@ elif tool == 'git':
 elif tool == 'python':
     assert args[:3] == ['-I', '-B', '-c']
     assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'
+    print('Core: synthetic OpenBLAS diagnostic', file=sys.stderr)
     result = dict(executable=str(root / '.venv/bin/python'), version='3.13.12',
                   prefix=str(root / '.venv'), imports={})
     for name in ('simrecon', 'numpy', 'h5py'):
@@ -133,6 +141,7 @@ def test_ready_reports_identities_limits_and_only_local_probes(
         "HEAD/tree:",
         "expected=0.12.19 observed=0.12.19",
         "expected=3.13.12 observed=3.13.12",
+        "java.version = 21.0.7",
         "java.vendor = permitted alternative vendor",
         "java.runtime.version = 21.0.7+6-test",
         "DEFERRED: JDK source-launcher and authenticated reader inputs",
@@ -140,8 +149,7 @@ def test_ready_reports_identities_limits_and_only_local_probes(
     ):
         assert expected in result.stdout
     assert str(root / "src/simrecon/__init__.py") in result.stdout
-    assert "SYNTHETIC_PRIVATE_HOME_DO_NOT_ECHO" not in result.stdout
-    assert "SYNTHETIC_SECRET_PROPERTY_DO_NOT_ECHO" not in result.stdout
+    assert "DO_NOT_ECHO" not in result.stdout + result.stderr
     assert {str(path): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
     calls = [
         json.loads(line) for line in Path(environment["DEV105_CALLS"]).read_text().splitlines()
@@ -159,11 +167,23 @@ def test_ready_reports_identities_limits_and_only_local_probes(
     ]
 
 
+def test_empty_optional_java_properties_do_not_expose_adjacent_settings(
+    local_checkout: tuple[Path, dict[str, str]],
+) -> None:
+    result = run_check(local_checkout, failure="java-empty-details")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "java.vendor = unreported" in result.stdout
+    assert "java.runtime.version = unreported" in result.stdout
+    assert "DO_NOT_ECHO" not in result.stdout + result.stderr
+
+
 @pytest.mark.parametrize(
     ("failure", "diagnostic"),
     [
         ("uv-version", "uv: wrong version"),
-        ("java-version", "Java: wrong version"),
+        ("java-version", "Java: wrong version: 17.0.1"),
+        ("java-empty-version", "Java: wrong version: unreported java.version"),
+        ("java-nonzero", "Java: nonzero command: status=13"),
         ("python-version", "worktree Python: wrong version"),
         ("prefix", "wrong worktree"),
         ("import", "wrong worktree/import"),
@@ -180,6 +200,7 @@ def test_unhealthy_local_prerequisites_fail_distinctly(
     assert result.returncode == 1, result.stdout + result.stderr
     assert diagnostic in result.stdout
     assert "synthetic local failure" not in result.stdout + result.stderr
+    assert "DO_NOT_ECHO" not in result.stdout + result.stderr
     assert "next:" in result.stdout and "LOCAL NOT READY" in result.stdout
 
 

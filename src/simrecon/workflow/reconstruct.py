@@ -165,6 +165,13 @@ def _reconstruct_workflow(
     acquisition_settings, optics_settings, carrier_settings, filtering_settings = (
         resolve_workflow_settings(acquisition, optics, carrier, filtering)
     )
+    # At the last time the increment applies in full. Multiplying by T then
+    # dividing by T can change the sign of a decreasing sequence's endpoint.
+    wiener = filtering_settings["wiener"]
+    increment = filtering_settings["wiener_increment"]
+    endpoint = wiener + increment
+    if endpoint <= 0:
+        raise_workflow_error("config", "effective Wiener parameter must remain positive")
     plane_policy = _enum(plane_policy, "plane_policy", ("native", "literal-2d-stack"))
     if (transfer is None) == (calibration is None):
         raise_workflow_error("selection", "select exactly one of transfer and calibration")
@@ -240,8 +247,9 @@ def _reconstruct_workflow(
         )
         schedule = np.array(
             [
-                filtering_settings["wiener"]
-                + (t + 1) * filtering_settings["wiener_increment"] / times
+                endpoint
+                if increment < 0 and t == times - 1
+                else wiener + (t + 1) * increment / times
                 for t in range(times)
             ],
             dtype=np.float64,

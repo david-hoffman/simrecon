@@ -431,9 +431,9 @@ class ReaderReservation:
 
 
 def selected_java() -> str:
-    java = os.environ.get("SIMRECON_JAVA")
-    assert java and Path(java).is_file(), "Tooling blocker: selected actual JDK missing"
-    return java
+    java = shutil.which(os.environ.get("SIMRECON_JAVA", "java"))
+    assert java is not None, "Tooling blocker: selected actual JDK missing"
+    return str(Path(java).absolute())
 
 
 def java_wrapper(tmp: Path, variant: str) -> Path:
