@@ -1,9 +1,7 @@
 # SIMrecon project
 
-**Version 1.0.** Git versions revisions. Active product status: CE02 preparation,
-CE03 optical transfers, CE04 known-parameter filtering/assembly, CE05 finite
-carrier/modulation estimation, CE06 selected acquisition modes and CE07 explicit
-workflow composition.
+**Version 1.0.** The [public operation guide](usage/public-operations.md) connects each
+exported function to its contract, example, implementation and evidence.
 
 ## Approved architecture and current public boundary
 
@@ -49,8 +47,10 @@ It composes explicit calibration/transfer selection, acquisition preparation,
 finite parameter estimation and per-time filtering/assembly. Its
 [usage guide](usage/c-workflow.md) explains explicit metadata and units; its
 [task pointer](tasks/c-equivalence-workflow.md) locates exact acceptance evidence.
-Independent physical recovery acceptance remains CE08. Historical C executable agreement is
-unqualified. The old `prepare_otf`, `reconstruct`, `reconstruct_volume` and retired
+The [CE08 studies](reports/c-equivalence-independent-acceptance.md) report
+independent numerical comparisons and simulated mode recovery under matched
+conditions. Experimental validation and historical C executable agreement
+remain unqualified. The old `prepare_otf`, `reconstruct`, `reconstruct_volume` and retired
 modules remain unavailable. The [retirement contract](contracts/c-equivalence-retirement-v1.md)
 removes the old scientific stack, including phase/OTF preparation, correction,
 calibration, estimation, simulation and reconstruction. The
@@ -66,9 +66,9 @@ The neutral public functions are `inspect`, `read`, `harmonize`, `write`,
 `declare_acquisition` and `export_imagej`, with their required records/errors.
 The scientific entries are `prepare_bands`, `prepare_bead_otf`, `declare_otf`,
 `sample_otf`, `prepare_acquisition_bands`, `reinterpret_2d_planes`,
-`estimate_parameters`, `reconstruct_known`, `reconstruct_workflow` and
-`reconstruct_summary`, with
-their declared records/errors. They remain explicit array/value boundaries.
+`estimate_parameters`, `declare_prepared_bands32`, `reconstruct_known`,
+`reconstruct_workflow` and `reconstruct_summary`, with their declared records
+and errors. They remain explicit array/value boundaries.
 Callers may compose neutral reads and declarations before the workflow; the
 workflow adds no file decoder, result writer or reconstruction CLI.
 The neutral CLI remains in the product. The delivery command is installed by
@@ -83,6 +83,14 @@ workflow and direct-stage entries keep their complete debugging records.
 compatibility boundary; [RM84 task evidence](tasks/reconstruction-memory.md)
 identifies implementation and measurement status. No fixed memory ceiling,
 disk-backed execution or expansion of source representation limits is implied.
+
+For stationary 3D known-parameter reconstruction, the
+[single-precision contract](contracts/single-known-reconstruction-v1.md)
+defines `declare_prepared_bands32` / `PreparedBands32` and the explicit
+`reconstruct_known(..., precision="single-mixed-v1")` route returning
+`KnownReconstruction32`. [Usage and limits](usage/c-known-reconstruction.md#opt-in-single-storage-known-reconstruction)
+describe the supported modes. Double remains the default. Neither workflow
+entry offers a precision selector.
 
 The separately authorized [wide allocation-byte contract](contracts/wide-allocation-domain-v1.md)
 replaces historical allocation-byte-only ceilings for known reconstruction,

@@ -2,15 +2,21 @@
 
 **Version 1.0. Active roadmap replaced on 2 November 2026.**
 
-**Reconstruction and the former scientific APIs are temporarily unavailable.**
+**Reconstruction is available through the current Python API.**
+Use the [public operation guide](usage/public-operations.md) for
+`reconstruct_workflow`, `reconstruct_summary` and `reconstruct_known`.
+The earlier `reconstruct`, `reconstruct_volume` and `prepare_otf` remain retired.
+The [independent studies](reports/c-equivalence-independent-acceptance.md)
+describe numerical agreement and simulated recovery within their stated limits.
+
 The [C-equivalence roadmap](plans/c-equivalence-roadmap.md) is the current execution
 plan. Its [common contract](contracts/c-equivalence-common-v1.md) requires the same
 mathematical mapping and finite decision procedure as the retained C call path,
 after any declared invertible representation/unit conversion. Bitwise agreement
 is not required. Earlier finite-model agreement does not establish this result.
 
-CE01 retires incompatible scientific components, their public bindings and stale
-scientific tests/fixtures in the first corrective PR. The retained functions are
+The initial retirement stage (CE01) removed incompatible scientific components,
+their public bindings and stale scientific tests/fixtures. That stage retained
 `inspect`, `read`, `harmonize`, `write`, `declare_acquisition` and `export_imagej`,
 with their required records/errors, neutral CLI and delivery tools. All accepted
 Agentic Software Delivery (ASD) improvements, full exact-candidate verification,
@@ -30,8 +36,10 @@ platform/report gates and the same-run M25 MRC memory measurement remain.
 | CE08 | Independently assess mathematical agreement, recoverable information, noise and limits. |
 
 Each stage waits for its exact completed predecessor and an approved source-derived
-public packet. The [CE01 task pointer](tasks/c-equivalence-reset.md) carries current
-execution evidence. The table is no claim that replacement runtime is available.
+public packet. The [CE01 task pointer](tasks/c-equivalence-reset.md) carries
+retirement evidence. The table describes the rebuild sequence. See
+[PROJECT.md](PROJECT.md#approved-architecture-and-current-public-boundary)
+for the current public boundary.
 Original source C, owner arrays, failed-study evidence and historical charges stay
 intact. C remains ignored/unshipped and must not be built, run, linked or imported.
 Only independently supplied matching C output/configuration bundles support an
