@@ -125,8 +125,10 @@ def assert_file(
     assert pixels.get("Type") == "float" and pixels.get("DimensionOrder") == "XYCZT"
     assert pixels.get("BigEndian", "false") in ("false", "0")
     assert [int(pixels.attrib["Size" + a]) for a in "XYCZT"] == [x, y, 1, z, t]
-    (channel,) = pixels.findall(q + "Channel")
-    assert int(channel.attrib["SamplesPerPixel"]) == 1
+    channels = pixels.findall(q + "Channel")
+    assert len(channels) <= 1
+    for channel in channels:
+        assert int(channel.get("SamplesPerPixel", "1")) == 1
     for axis, step in zip("XYZ", pitch, strict=True):
         key = "PhysicalSize" + axis
         if step is None:
@@ -177,6 +179,8 @@ def assert_import(
     assert raw["dimensions_xyczt"] == view["dimensions_xyczt"] == [x, y, 1, z, t]
     assert raw["order"] == "XYCZT" and raw["little_endian"] is True
     assert raw["pixel_type"] == "float" and raw["rgb"] is False
+    assert len(raw["channels"]) <= 1
+    assert all(channel["samples_per_pixel"] == 1 for channel in raw["channels"])
     assert raw["image_count"] == view["stack_size"] == t * z
     assert view["bit_depth"] == 32
     cal = view["calibration"]
@@ -201,7 +205,7 @@ def assert_import(
 @pytest.mark.parametrize(
     "name,shape,xy,dz",
     [
-        ("full", (2, 6, 18, 24), 0.71 / 1.5, 1.13 / 2),
+        ("full", (2, 8, 18, 24), 0.71 / 1.5, 1.13 / 2),
         ("literal", (2, 1, 24, 32), 1 / 2, 0.337),
         ("fractional", (2, 3, 18, 24), 1 / 1.5, None),
         ("strided", (1, 2, 2, 4), 1.0, 1.0),
@@ -223,6 +227,11 @@ def test_signed_copy_in_both_readers(
     before = snapshot(result)
     # C-order iteration of logical samples, independent scalar IEEE conversion.
     stored = struct.pack(f"<{result.image.size}f", *result.image.flat)
+    if name == "full":
+        # A repeated plane could hide a Z or T permutation in all three readers.
+        t, z, y, x = shape
+        size = y * x * 4
+        assert len({stored[i : i + size] for i in range(0, len(stored), size)}) == t * z
     pitch = (xy, xy, dz)
     path = tmp_path / "signed.ome.tif"
     report = fiji.export_reconstruction_imagej(str(path) if name == "literal" else path, result)
@@ -329,12 +338,23 @@ def test_true2d_positive_pitch_uses_axial_zoom(fiji: Any, tmp_path: Path) -> Non
     assert_file(path, report.metadata_json, result.image.shape, pitch, stored)
 
 
-def test_spacing_limits_and_exact_image(fiji: Any, tmp_path: Path, small: Any) -> None:
-    result = sampling(small, dxy_um=2**-149, dz_um=MAX32)
+@pytest.mark.parametrize(
+    "xy,dz",
+    [
+        (2**-149, MAX32),
+        # Spacings need only round to positive finite binary32. Preserve the
+        # original binary64 even just outside the exact binary32 endpoints.
+        (3 * 2**-151, math.nextafter(MAX32, math.inf)),
+    ],
+)
+def test_spacing_limits_and_exact_image(
+    fiji: Any, tmp_path: Path, small: Any, xy: float, dz: float
+) -> None:
+    result = sampling(small, dxy_um=xy, dz_um=dz)
     result = replace(result, image=np.zeros_like(result.image))
     path = tmp_path / "limits.ome.tif"
     report = fiji.export_reconstruction_imagej(path, result)
-    pitch = (2**-149, 2**-149, MAX32)
+    pitch = (xy, xy, dz)
     stored = bytes(result.image.size * 4)
     assert_report(report, path, result, pitch, stored)
     assert_file(path, report.metadata_json, result.image.shape, pitch, stored)

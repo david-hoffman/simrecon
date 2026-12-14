@@ -39,7 +39,7 @@ def selected(case: dict[str, Any], index: int) -> None:
 
 def reconstruction(name: str) -> Any:
     if name == "full":
-        case = workload((2, 2, 3, 12, 16))
+        case = workload((2, 2, 4, 12, 16))
         case["acquisition"].update(dxy_um=0.71, dz_um=1.13, lateral_zoom=1.5, axial_zoom=2)
         selected(case, 1)
         return simrecon.reconstruct_workflow(**case)
