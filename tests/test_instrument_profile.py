@@ -243,17 +243,14 @@ def check_value(choice: Any, resolved: Any, supplied: Any) -> None:
     """Allow immutable map values or references to the matching CE07 input identity."""
     value = choice.value
     if isinstance(supplied, np.ndarray):
-        name, shape, dtype, digest = identity(supplied, choice.path)
+        expected = identity(supplied, choice.path)
         if isinstance(value, str):
-            assert name in value or digest in value
+            assert choice.path in value or expected[3] in value
             return
         if hasattr(value, "sha256"):
-            assert (value.name, value.shape, value.dtype, value.sha256) == (
-                name,
-                shape,
-                dtype,
-                digest,
-            )
+            assert (value.name, value.shape, value.dtype, value.sha256) == expected
+            return
+        if isinstance(value, tuple) and value == expected:
             return
     same_workflow(value, resolved)
 
@@ -301,9 +298,10 @@ def check_choices(result: Any, args: dict[str, Any], direct: Any) -> None:
     for key in ("plane_policy", "header_timestamp_unit"):
         check(key, settings[key], "override" if key in args else "default")
     if direct.calibration is not None:
-        bead = args.get("calibration", {}).get("settings", {})
+        calibration = args.get("calibration")
+        bead = {} if calibration is None else calibration["settings"]
         for key, value in direct.calibration.resolved_settings:
-            if "calibration" not in args:
+            if calibration is None:
                 source = "prepared"
             elif key == "background_policy":
                 source = "derived"
@@ -404,6 +402,8 @@ def test_one_profile_two_specimens_and_independent_bead_sampling() -> None:
         transfer_identity=second["transfer_identity"],
     )
     reused = check_run(second, expected)
+    # CE07 also accepts an explicit absent source and general run mappings.
+    check_run(dict(second, calibration=None, acquisition=UserDict(second["acquisition"])), expected)
     assert reused.profile_sha256 == raw.profile_sha256
     assert not np.shares_memory(reused.workflow.transfer.samples, raw.workflow.transfer.samples)
     assert not np.array_equal(reused.workflow.image, raw.workflow.image)
