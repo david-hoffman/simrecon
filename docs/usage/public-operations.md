@@ -22,6 +22,8 @@ settings or a matching optical transfer function (OTF). The
 carrier, filtering and identities. Use `reconstruct_summary` for compact
 diagnostics or `reconstruct_workflow` to inspect all stages. Both return a signed
 `(time, z, y, x)` image and coordinates in micrometres.
+For specimens with the same optics and spacing, [reuse an instrument
+profile](instrument-profiles.md) and inspect the settings chosen for each run.
 
 **Starting with Priism MRC files?** Follow the [synthetic file example](raw-acquisition-declarations.md#explicitly-compose-an-mrc-read).
 Use `inspect`, then `harmonize` with your plane order and sampling. For a complete

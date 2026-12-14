@@ -65,7 +65,9 @@ signed intensities, how to compare the arrays and how to reproduce the inputs.
 Pass specimen counts in `(time, direction, phase, z, y, x)` order. For raw
 bead calibration, pass counts in `(phase, z, y, x)` order. Use the
 acquisition and optical settings for your experiment, including each
-stack's own pixel and z spacing.
+stack's own pixel and z spacing. For repeated experiments,
+[save an instrument profile](docs/usage/instrument-profiles.md) and reuse a
+prepared bead calibration across specimens.
 
 ```python
 from simrecon import reconstruct_workflow
