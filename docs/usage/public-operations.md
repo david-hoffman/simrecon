@@ -34,9 +34,10 @@ Check the [workflow input restrictions](../contracts/c-equivalence-workflow-v1.m
 first. The example demonstrates layout only. Its unequal lateral pitches would
 fail the workflow's single `dxy_um` requirement.
 
-**Viewing in Fiji?** [Export a viewing copy](imagej-export.md#fiji-importer-options)
-of a supported acquisition with `export_imagej`. It takes a resolved file
-description. Saving a reconstructed NumPy array is a separate caller operation.
+**Viewing in Fiji?** [Save and measure a signed reconstruction](fiji-reconstruction.md)
+with `simrecon.fiji.export_reconstruction_imagej` and a summary or full workflow
+result. To [view raw illumination settings](imagej-export.md#fiji-importer-options),
+pass a resolved acquisition file description to `export_imagej`.
 
 **Real data.** The [owner's raw file observations](../architecture/owner-mrc-observations.md#raw-acquisition)
 show why nine sections can mean three orientations × three phases. The files
