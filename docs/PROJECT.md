@@ -2,6 +2,8 @@
 
 **Version 1.0.** The [public operation guide](usage/public-operations.md) connects each
 exported function to its contract, example, implementation and evidence.
+The [installed demo](usage/installed-demo.md) runs the public workflow on a
+packaged simulation and checks the signed image against independent truth.
 
 ## Approved architecture and current public boundary
 

@@ -2,13 +2,14 @@
 
 ## How do I try this?
 
-- Run the [checkout quick start](../../README.md#install-and-run-the-quick-start).
-  The [example](../../examples/reconstruct_simulated.py) passes NumPy arrays to
-  `reconstruct_workflow` and prints the signed image shape and sampling.
-  An installed demo without the checkout is [planned in #137](https://github.com/david-hoffman/simrecon/issues/137).
-- To compare an image with independently generated ground truth, follow the
-  [simulation study](../studies/simulation-capstone/README.md). The reconstruction
-  gets detector frames, calibration and settings. Only the evaluation uses truth.
+- [Install SIMrecon](../../README.md#install-and-run-the-quick-start), then run
+  `python -m simrecon.demo` from any directory. The [demo guide](installed-demo.md)
+  shows how to load NumPy arrays, inspect a signed slice and compare both the
+  reconstruction and the same-exposure average with independent truth.
+- The [demo module](../../src/simrecon/demo.py) provides `load_example` and
+  `check_recovery` under `simrecon.demo`. The [tests](../../tests/test_installed_demo.py)
+  exercise both workflow entries on this one matched simulation. For larger
+  examples with fitted carriers, see the [simulation study](../studies/simulation-capstone/README.md).
 - To follow a call into the code, try the [two worked routes](#how-can-i-check-or-extend-an-operation)
   or look up a name in the [operation map](#where-does-each-operation-run).
 

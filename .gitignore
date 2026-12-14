@@ -16,3 +16,4 @@ artifacts/
 # Generated numerical arrays
 *.npy
 *.npz
+!src/simrecon/demo_data.npz

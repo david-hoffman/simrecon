@@ -24,19 +24,41 @@ The same-exposure average left the pair unresolved.*
 
 ## Install and run the quick start
 
-SIMrecon requires Python 3.13. From a checkout, use [uv](https://docs.astral.sh/uv/)
-to install the locked environment and run the example.
+With SIMrecon installed, run `python -m simrecon.demo` from any directory.
+For a fresh install, use [uv](https://docs.astral.sh/uv/) to set up Python 3.13
+and the locked runtime dependencies.
 
 ```sh
 git clone https://github.com/david-hoffman/simrecon.git
 cd simrecon
-uv sync --locked
-uv run --locked --no-sync python examples/reconstruct_simulated.py
+uv sync --locked --no-dev --no-editable
+. .venv/bin/activate
+python -m simrecon.demo
 ```
 
-The example generates a small noiseless acquisition and its matched transfer
-in memory. It prints the signed image shape `(1, 4, 16, 16)` in
-`(time, z, y, x)` order and the physical sampling.
+The demo reconstructs five simulated phases and compares the signed image with
+independent source truth. Expect **0.773% relative error** (limit 3.5%) and
+66.845% for the conventional average of the same exposures. In this noiseless
+simulation the workflow uses a known pattern frequency and fits the modulation.
+
+To inspect the NumPy arrays, run this in the same environment.
+
+```python
+from simrecon import reconstruct_workflow
+from simrecon.demo import check_recovery, load_example
+
+specimen, settings, truth, average = load_example()
+result = reconstruct_workflow(specimen, **settings)
+print(result.image.shape, check_recovery(result.image))  # (1, 4, 16, 16), about 0.00773
+
+exposure = specimen[0, 0, 0, 2]  # First phase at z = 0 µm, 8 × 8 detector samples
+signed_slice = result.image[0, 2]  # Same depth, 16 × 16 reconstructed samples
+print(exposure[0, 0], signed_slice[0, 0], truth[2, 0, 0], average[2, 0, 0])
+```
+
+The output axes are `(time, z, y, x)`, with pitches of 0.5 µm in x and y
+and 1 µm in z. The [demo guide](docs/usage/installed-demo.md) explains the
+signed intensities, how to compare the arrays and how to reproduce the inputs.
 
 ## Reconstruct your data
 
