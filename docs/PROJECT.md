@@ -120,6 +120,10 @@ and exact-candidate evidence; historical RM84 evidence retains its original scop
   describe pinned-reader results and limits. Original sources remain necessary for
   opaque-byte recovery; arrays, reconstruction results and modern MRC input are
   outside this export adapter.
+- [Reconstruction export](usage/fiji-reconstruction.md) uses
+  `simrecon.fiji.export_reconstruction_imagej` to write a signed float32
+  OME-BigTIFF from a summary or full workflow result. The report records
+  spatial sampling, the original float64 image digest and rounding errors.
 
 [Library boundaries](architecture/library-design.md) and [data flow](architecture/data-flow.md)
 describe the active file and array routes. [Scientific context](SCIENTIFIC-CONTEXT.md)

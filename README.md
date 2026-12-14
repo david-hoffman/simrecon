@@ -92,6 +92,15 @@ intermediate histories. `reconstruct_workflow` remains available for complete
 in-memory debugging records. Supported-volume memory use depends on the workload;
 neither entry promises a fixed memory ceiling.
 
+To [measure the reconstruction in Fiji](docs/usage/fiji-reconstruction.md),
+save a signed float32 viewing copy with the output spacing in micrometres.
+
+```python
+from simrecon.fiji import export_reconstruction_imagej
+
+report = export_reconstruction_imagej("demo.ome.tif", result)  # Choose a new path
+```
+
 ## Follow the reconstruction
 
 ```mermaid
