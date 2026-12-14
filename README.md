@@ -5,6 +5,10 @@ microscopy (SIM) images. It takes specimen exposures, acquisition settings,
 and either raw bead calibration or a prepared optical transfer. It returns a
 signed image and physical coordinates in micrometres.
 
+Use the [public operation guide](docs/usage/public-operations.md) to start
+with NumPy arrays or microscopy files, view an acquisition in Fiji, or trace
+a function from its example to the equations, Python code and tests.
+
 ![XY maximum-intensity projections of synthetic-cell truth, the exposure average, and SIMrecon](docs/studies/simulation-capstone/figures/cell-xy-mip.png)
 
 *For the original cell, each panel projects the brightest signed sample over

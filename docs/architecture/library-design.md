@@ -1,7 +1,8 @@
 # Library design: explicit file and array operations
 
-**Version 1.0. CE02–CE07 product boundary.** [PROJECT.md](../PROJECT.md) is the canonical
-project record; public contracts define exact behavior.
+**Version 1.0.** [PROJECT.md](../PROJECT.md) is the canonical project record.
+The [public operation guide](../usage/public-operations.md) links the current
+functions, records and errors to their contracts, examples and tests.
 
 The array boundary supports specimen preparation, empirical transfers, finite
 carrier/modulation estimation and known-parameter native filtering/assembly under
@@ -27,8 +28,10 @@ below retains its original pending-approval language and old candidate claims.
 | `prepare_bead_otf`, `declare_otf`, `sample_otf` | Prepare, declare and sample complete complex transfer records. | [CE03 transfers](../contracts/c-equivalence-optical-transfer-v1.md) |
 | `estimate_parameters` | Estimate per-time carriers/modulation with the finite source procedure and immutable overlap/trace diagnostics. | [CE05 estimation](../contracts/c-equivalence-carrier-modulation-v1.md) |
 | `reconstruct_known` | Filter native bands and assemble a signed real image with supplied parameters. | [CE04 filtering/assembly](../contracts/c-equivalence-known-parameters-v1.md) |
+| `declare_prepared_bands32` | Declare prepared bands for stationary 3D `reconstruct_known` with `precision="single-mixed-v1"`. | [Single-precision profile](../contracts/single-known-reconstruction-v1.md) |
 | `prepare_acquisition_bands`, `reinterpret_2d_planes` | Prepare selected 2D/3D modes and explicitly adapt literal plane streams. | [CE06 acquisition modes](../contracts/c-equivalence-acquisition-modes-v1.md) |
 | `reconstruct_workflow` | Select the declared calibration/transfer, prepare acquisition bands, estimate parameters and reconstruct each effective time. | [CE07 workflow](../contracts/c-equivalence-workflow-v1.md) |
+| `reconstruct_summary` | Return the same signed image and coordinates with fitted parameters and compact diagnostics. | [Summary result](../contracts/reconstruction-memory-v1.md) |
 
 The thin command-line interface (CLI) offers `simrecon inspect`, `simrecon convert`
 and `simrecon export-imagej` through the same public boundaries. `delivery doctor`
@@ -43,8 +46,8 @@ binary agreement, physical recovery or resolution claim.
 
 ## Source packages
 
-The root `simrecon` facade retains its 36 supported exports. The shallow source
-packages group whole modules by responsibility:
+The [root `simrecon` package](../../src/simrecon/__init__.py) exports the public
+functions, records and errors. The source packages group modules by responsibility:
 
 - [`io/`](../../src/simrecon/io/) contains Priism inspection/decoding, selected
   pixel reads, metadata resolution, MRC writing and ImageJ export. The

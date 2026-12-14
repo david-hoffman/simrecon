@@ -6,7 +6,9 @@ entry follows the selected retained-C bead procedure; passing an arbitrary
 normalized PSF through a Fourier transform does not supply that procedure.
 [Known-parameter filtering and assembly](c-known-reconstruction.md) consumes these
 actual transfer records with accepted specimen bands and supplied parameters.
-Carrier fitting, file workflow composition and recovery acceptance remain later stages.
+[Carrier fitting](c-parameter-estimation.md) and the [array workflow](c-workflow.md)
+can also use these transfers. The [independent studies](../reports/c-equivalence-independent-acceptance.md)
+describe recovery on matched simulations.
 
 Use decoded arrays and explicit acquisition settings. This stage opens no
 files and estimates no physical bead parameters through the retired optimizer.
@@ -75,6 +77,8 @@ magnitude/sign angle, rather than `C+i*S`. Optional axis/origin repairs,
 support cleanup, each-quadrature normalization, forced first-order phase and
 final conjugation follow the contract's exact ordering.
 
+## Declare and sample a table
+
 Complete supplied transfer samples can instead be declared directly. Radial
 layout is `(order,radius,axial)`; full layout is `(order,axial,y,x_half)`.
 The origins lie at index 0, and full x stores the nonnegative half. Samples
@@ -83,7 +87,8 @@ values into owned complex128 storage; it applies no normalization or symmetry
 repair. All orders must be supplied explicitly.
 
 ```python
-from simrecon import declare_otf
+import numpy as np
+from simrecon import declare_otf, sample_otf
 
 r, z = np.indices((5, 4))
 first = 1 + 2*r + 3*z + 1j*(r-z)
@@ -116,7 +121,8 @@ default repairs are not automatically safe at z length 1. Consume the actual
 prepared complex128 transfer directly, without complex64 redeclaration or
 axial-step rebinding. Complete declared layouts and prepared values compose
 with [known reconstruction](c-known-reconstruction.md) and the accepted
-[acquisition modes](c-acquisition-modes.md); file workflow binding is separate. Historical effective external FFT headers/libraries
+[acquisition modes](c-acquisition-modes.md). Read files separately before
+calling the array workflow. Historical effective external FFT headers/libraries
 remain unqualified. This work proves the declared source mathematics; it makes
 no bitwise C-output, image recovery or resolution claim. The
 [small sampling control](../reports/c-otf-control.md) explains the independent
